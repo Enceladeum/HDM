@@ -152,6 +152,9 @@ public sealed unsafe class SpawnService : IDisposable
     // the zone recycles — the slot is drawn from the never-reset _nameSerial, so it is unique for the whole
     // session and safe to key a peer's puppet on. Populated at spawn, dropped on every _spawned removal.
     private readonly Dictionary<ushort, int> _slotByIndex = new();
+    // b58: what each tracked index held when we created it (object address + the synthetic name), so a map-change
+    // clear can tell OUR live puppet from whatever the game put in a recycled slot.
+    private readonly Dictionary<ushort, (nint Address, string Name)> _identity = new();
 
     // GLOBAL object indices of the puppets THIS client ORIGINATED — spawned as a local DM action, NOT the
     // mirrors HdmIpc reproduces from a peer's broadcast (those TrySpawn with originated:false). A subset of
@@ -381,6 +384,7 @@ public sealed unsafe class SpawnService : IDisposable
         }
 
         _spawned.Add(globalIdx);
+        _identity[globalIdx] = ((nint)native, puppetName);
         if (originated) _originated.Add(globalIdx); // a local DM spawn — possessable here; a mirror (originated:false) is not
         _slotByIndex[globalIdx] = slot; // retain the mint-time serial as this puppet's stable sync slot
 
@@ -538,6 +542,7 @@ public sealed unsafe class SpawnService : IDisposable
         }
 
         _spawned.Remove(globalIndex);
+        _identity.Remove(globalIndex);
         _originated.Remove(globalIndex); // keep the ownership set in lockstep (no-op for a mirror)
         // Drop the slot and tell the IPC layer the puppet is gone (so peers despawn their copy). Capture the
         // slot BEFORE removing it; skip the notify if we somehow held no slot for this index.
@@ -662,7 +667,43 @@ public sealed unsafe class SpawnService : IDisposable
         }
         _slotByIndex.Clear();
         _spawned.Clear();
+        _identity.Clear();
         _originated.Clear(); // zone change / logout frees every puppet — drop ownership tracking with them
+    }
+
+    /// <summary>b58: true while <paramref name="globalIndex"/> still holds the exact object we spawned there (same
+    /// address, same synthetic name). False once the game has freed or recycled the slot.</summary>
+    public bool IsStillOurs(ushort globalIndex)
+    {
+        if (!_spawned.Contains(globalIndex) || !_identity.TryGetValue(globalIndex, out var id)) return false;
+        var obj = _objects[globalIndex];
+        return obj != null && obj.Address == id.Address && obj.Name.TextValue == id.Name;
+    }
+
+    /// <summary>b58 (DM: clean up on ANY map change, HM-Sync loads included). An HMS map load or return swaps the
+    /// scene without a territory change, so the client objects survive it and TerritoryChanged never fires. Delete
+    /// every puppet that is still ours; for a slot the game already freed or recycled (a real zone change), only
+    /// drop the tracking (never delete what the game put there: Brio's guard). Peers are told either way.
+    /// Returns (deleted, dropped).</summary>
+    public (int Deleted, int Dropped) ClearForMapChange()
+    {
+        int deleted = 0, dropped = 0;
+        _readyJobs.Clear();   // never apply a guise across the line
+        foreach (var idx in new List<ushort>(_spawned))
+        {
+            if (IsStillOurs(idx)) { Despawn(idx); deleted++; continue; }
+            _guise.Forget(idx); _humanGuise.Forget(idx); _anim.Forget(idx);
+            _spawned.Remove(idx);
+            _identity.Remove(idx);
+            _originated.Remove(idx);
+            if (_slotByIndex.Remove(idx, out var slot))
+            {
+                try { PuppetRemovedEvent?.Invoke(idx, slot); }
+                catch (Exception e) { _log.Error(e, $"Spawn: PuppetRemovedEvent (map change) for obj#{idx} threw."); }
+            }
+            dropped++;
+        }
+        return (deleted, dropped);
     }
 
     public void Dispose()

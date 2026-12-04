@@ -529,6 +529,27 @@ public sealed partial class MainWindow
         if (on) Mods.Begin(idx); else Mods.End(idx, redraw: false, announce: false);   // b51: despawn / spawn paths stay silent
     }
 
+    /// <summary>b58 (DM: "do clean up when we detect any map change, that would solve both hms in and out without
+    /// relying on an ipc sniff and real map changes too"). Dalamud's MapIdChanged fires on a real zone change AND on an
+    /// HM-Sync map load or return (those swap the scene without a territory change, so TerritoryChanged never fires and
+    /// the puppets used to survive into the next map). Ends each puppet's mods (without touching a recycled slot),
+    /// releases possession, empties the spawn queue, then SpawnService deletes what is still ours and forgets the rest.
+    /// Peers' copies go too: their own map changed with the session, and our despawn notices reach them.</summary>
+    private void OnMapChanged(uint mapId)
+    {
+        _spawnQueue.Clear();
+        var orphans = Mods?.EndAbsent(_spawn.Spawned.ToList()) ?? 0;   // a real zone change may have dropped tracking first
+        if (orphans > 0) _log.Information($"Spawn: map changed: ended the mods of {orphans} puppet(s) the game already freed.");
+        if (_spawn.Count == 0) return;
+        if (_possession.IsPossessing) _possession.Release();
+        foreach (var idx in _spawn.Spawned.ToList())
+            Mods?.End(idx, redraw: false, announce: false, objectGone: !_spawn.IsStillOurs(idx));
+        var (deleted, dropped) = _spawn.ClearForMapChange();
+        _puppetGuise.Clear(); _puppetTid.Clear(); _puppetSpeed.Clear(); _puppetScale.Clear();
+        _stageAll = false; _animApplyToPuppet = false; _selectedPuppet = ushort.MaxValue;
+        _log.Information($"Spawn: map changed (map {mapId}): cleared the scene's puppets ({deleted} despawned, {dropped} already freed by the game).");
+    }
+
     private void DespawnAllPuppets()
     {
         _spawnQueue.Clear();

@@ -56,7 +56,7 @@ public sealed partial class MainWindow : Window, IDisposable
     // The whole apparatus is gated behind HDM_TESTING (defined only on a Debug build — see HDM.csproj), so
     // the public Release build compiles the plain "HDM v<Version>" header with no b-tag. The
     // testing identity therefore auto-normalizes on promotion; there is nothing to strip by hand.
-    private const int InternalBuild = 57;
+    private const int InternalBuild = 58;
 #endif
 
     private readonly MobIndex _index;
@@ -231,6 +231,7 @@ public sealed partial class MainWindow : Window, IDisposable
         _anim.SelfOneShotEnded += OnSelfOneShotEnded;            // b24: settle peers when the DM's own one-shot ends
         _anim.SelfReleasedByMovement += OnSelfReleasedByMovement;  // b24: moving releases the DM's held pose
         _pi = pi; _objects = objects; _targets = targets; _clientState = clientState; _textures = textures; _log = log; _accent = accent;
+        _clientState.MapIdChanged += OnMapChanged;   // b58: every map change clears the scene's puppets
 
         SizeConstraints = new WindowSizeConstraints
         {
@@ -3759,6 +3760,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
     public void Dispose()
     {
+        _clientState.MapIdChanged -= OnMapChanged;
         foreach (var idx in _spawn.Spawned.ToList()) SetPuppetMods(idx, false);   // b46: leave no assignment behind
         _anim.SelfOneShotEnded -= OnSelfOneShotEnded;
         _anim.SelfReleasedByMovement -= OnSelfReleasedByMovement;

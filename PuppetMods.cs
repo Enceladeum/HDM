@@ -111,7 +111,7 @@ public sealed unsafe class PuppetMods : IDisposable
     /// <remarks>b51: <paramref name="announce"/> = tell peers the mods are gone. False when the puppet is about to be
     /// despawned or re-frozen: a "mods: none" update that overtakes the despawn on the wire made HMS on the peer
     /// resurrect the puppet as an orphan copy (DM's two-client test).</remarks>
-    public void End(int idx, bool redraw, bool announce = true)
+    public void End(int idx, bool redraw, bool announce = true, bool objectGone = false)
     {
         _pending.Remove(idx);
         var wasRemote = _remote.Remove(idx);
@@ -122,13 +122,22 @@ public sealed unsafe class PuppetMods : IDisposable
                 _deleteTemp.Invoke(f.Collection);
                 if (!wasRemote && announce) FrozenForSync?.Invoke(idx, null);
             }
-            if (_objects[idx] is { Address: not 0 })
+            if (!objectGone && _objects[idx] is { Address: not 0 })   // b58: never touch a recycled slot
             {
                 AsPlayer(idx, () => _setCollection.Invoke(idx, null, allowCreateNew: false, allowDelete: true));
                 if (redraw) _redraw.Invoke(idx, RedrawType.Redraw);
             }
         }
         catch { /* Penumbra gone */ }
+    }
+
+    /// <summary>b58: end the mods of every index that is no longer a live puppet (the game freed it in a zone change
+    /// before HDM saw the map change), without touching the slot. Returns how many were ended.</summary>
+    public int EndAbsent(ICollection<ushort> live)
+    {
+        var gone = _frozen.Keys.Concat(_pending.Keys).Distinct().Where(i => !live.Contains((ushort)i)).ToList();
+        foreach (var idx in gone) End(idx, redraw: false, announce: false, objectGone: true);
+        return gone.Count;
     }
 
     private void Tick(IFramework _)
