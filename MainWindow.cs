@@ -56,7 +56,7 @@ public sealed partial class MainWindow : Window, IDisposable
     // The whole apparatus is gated behind HDM_TESTING (defined only on a Debug build — see HDM.csproj), so
     // the public Release build compiles the plain "HDM v<Version>" header with no b-tag. The
     // testing identity therefore auto-normalizes on promotion; there is nothing to strip by hand.
-    private const int InternalBuild = 58;
+    private const int InternalBuild = 61;
 #endif
 
     private readonly MobIndex _index;
@@ -486,6 +486,7 @@ public sealed partial class MainWindow : Window, IDisposable
         try
         {
             DrawPossessionBanner();   // b55: Release reachable from every tab
+            if (DrawRefitLoading()) return;   // b59: first refit pass holds the window on a loading panel
             if (!ImGui.BeginTabBar("##hgtabs")) return;
 
             var catalogFlags = _focusCatalogTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
@@ -2911,6 +2912,28 @@ public sealed partial class MainWindow : Window, IDisposable
                              "until you move or Reset to Normal. Off: it returns to idle when it ends.");
     }
 
+    /// <summary>b59: while UniversalPoses generates refits (first run, or a patch changed their inputs), the window shows
+    /// a loading panel instead of the tabs, so nobody picks from a pose list that is about to change. Possession's
+    /// Release stays reachable above it. Returns true while it is showing.</summary>
+    private bool DrawRefitLoading()
+    {
+        if (_poses.Porter is not { Generating: true } p) return false;
+        var avail = ImGui.GetContentRegionAvail();
+        var w = Math.Min(avail.X, 360f * Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale);
+        ImGui.SetCursorPos(ImGui.GetCursorPos() + new System.Numerics.Vector2((avail.X - w) / 2, Math.Max(0, avail.Y / 2 - 60f * Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale)));
+        ImGui.BeginGroup();
+        ImGui.TextColored(_accent.Primary, "Fitting poses to every race");
+        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + w);
+        ImGui.TextDisabled("Poses borrowed from a body with other proportions are refitted to each body's bone lengths, from your own game files. " +
+                           "This runs once after an install or a game patch; the window opens when it is done.");
+        ImGui.PopTextWrapPos();
+        ImGui.Spacing();
+        var frac = p.Total > 0 ? (float)p.Done / p.Total : 0f;
+        ImGui.ProgressBar(frac, new System.Numerics.Vector2(w, 0), $"{p.Done} / {p.Total}");
+        ImGui.EndGroup();
+        return true;
+    }
+
     // b31: which races/sexes ship this pose's animation, and where this body borrows it from (Universal poses).
     private readonly Dictionary<ushort, string> _nativeLine = new();
     private string NativeBodiesLine(LibEntry e)
@@ -2923,7 +2946,9 @@ public sealed partial class MainWindow : Window, IDisposable
             _nativeLine[e.Id] = line;
         }
         var donor = _ctxBody > 0 ? porter.DonorFor(_ctxBody, e.Key) : 0;
-        return donor > 0 ? line + $"\nThis body borrows it from {UniversalPoses.BodyName(donor)}" + (porter.Active ? "" : " (Universal poses is off)") : line;
+        if (donor == 0) return line;
+        var how = porter.IsRefit(_ctxBody, e.Key) ? ", refitted to this body's proportions" : "";
+        return line + $"\nThis body borrows it from {UniversalPoses.BodyName(donor)}{how}" + (porter.Active ? "" : " (Universal poses is off)");
     }
 
     private RowView PoseView(LibEntry e, string group, bool showGroup)
@@ -3649,12 +3674,16 @@ public sealed partial class MainWindow : Window, IDisposable
             }
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Many NPC poses ship for only a few races (adjust cap: male Midlander and male Elezen).\n" +
-                                 "On: a body without its own animation borrows the closest race's, through an in-memory\n" +
-                                 "Penumbra swap, for every character on your screen (you, puppets, peers running HDM).\n" +
-                                 "No files are changed; the swap goes away when HDM unloads.\n" +
+                                 "On: a body without its own animation borrows the closest race's, through a temporary\n" +
+                                 "Penumbra mod, for every character on your screen (you, puppets, peers running HDM).\n" +
+                                 "Borrowed from a body with other proportions (even the other sex), a pose is refitted\n" +
+                                 "to this body's bone lengths from your own game files, once per game patch, into HDM's\n" +
+                                 "config folder. Game files are never changed; the mod goes away when HDM unloads.\n" +
                                  "Off: only poses this body has its own animation for are listed.");
             ImGui.SameLine();
-            ImGui.TextDisabled(porter.Active ? $"active · {porter.Rewrites} borrowed animations" : porter.Status);
+            var refit = porter.Refitting ? " · refitting other builds…"
+                : porter.RefitCache.Files > 0 ? $" ({porter.RefitCache.Files} refitted, {porter.RefitCache.Bytes / 1048576.0:0} MB)" : "";
+            ImGui.TextDisabled(porter.Active ? $"active · {porter.Rewrites} borrowed animations{refit}" : porter.Status);
         }
         ImGui.Spacing();
 

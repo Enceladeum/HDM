@@ -39,6 +39,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
     [PluginService] internal static ITextureProvider Textures { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
+    [PluginService] internal static INotificationManager Notifications { get; private set; } = null!;   // b59: refit progress toast
 
 #if HDM_TESTING
     // Testing build (HDM_TESTING / Debug): the command surface is /hdmt ONLY. It deliberately never
@@ -242,7 +243,7 @@ public sealed class Plugin : IDalamudPlugin
         _harvest.Enabled = config.HarvestMobNames; // seed the runtime name/territory harvester (default off — opt in via Config)
         _guise.ClearDisguiseOnMapChange = config.ClearDisguisesOnMapChange; // seed the opt-in map-hop own-body strip (default off — keep disguise across zones)
         // b33: every event pose on every adult body, via Penumbra temporary-mod swaps. See UniversalPoses.
-        _universal    = new UniversalPoses(PluginInterface, Framework, DataManager, Log, config, poses);
+        _universal    = new UniversalPoses(PluginInterface, Framework, DataManager, Log, config, poses, Notifications);
         poses.Porter  = _universal;
         _anim.ClipSecondsOf = poses.ClipSeconds;   // b34: lets the IPC receiver hold a peer's ending
         _anim.HasEffectOf   = poses.HasEffect;     // b42: poses whose animation spawns an effect...

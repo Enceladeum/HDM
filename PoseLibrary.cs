@@ -399,7 +399,7 @@ public sealed class PoseLibrary
         if (body <= 0) return Poses;
         if (_universal && Porter is { Active: true } porter)
         {
-            // b42: this body's own poses plus those a same-build body can lend it (see UniversalPoses.BuildGroup).
+            // b42: this body's own poses plus those another body can lend it (b61: swapped between identical skeletons, refitted otherwise).
             if (_posesByBody.TryGetValue(-body, out var all)) return all;
             bool Ok(ushort id) => !_keyById.TryGetValue(id, out var k) || HasAnimation(body, id) || porter.DonorFor(body, k) > 0;
             var u = Poses.Select(g => new LibGroup(g.Name, g.Items.Where(e => Ok(e.Id) && (e.HoldId == 0 || Ok(e.HoldId))).ToList()))
