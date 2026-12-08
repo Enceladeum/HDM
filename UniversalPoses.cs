@@ -33,7 +33,11 @@ namespace HDM;
 /// </summary>
 public sealed class UniversalPoses : IDisposable
 {
+#if HDM_TESTING
+    private const string Tag = "HDMT.UniversalPoses";   // b62: HDMT co-loads beside prod HDM; one tag let each replace or remove the other's mod
+#else
     private const string Tag = "HDM.UniversalPoses";
+#endif
     private const int Priority = -100;   // below any temporary mod a user or sync tool might add for the same path
     private static readonly int[] Bodies =
         [101, 201, 301, 401, 501, 601, 701, 801, 901, 1001, 1101, 1201, 1301, 1401, 1501, 1601, 1701, 1801];
@@ -126,13 +130,13 @@ public sealed class UniversalPoses : IDisposable
             }
             _framework.RunOnFrameworkThread(() =>
             {
-                _swaps = swaps;
+                _swaps ??= swaps;   // b62: the refit hand-over may have run first (same instance either way)
                 foreach (var kv in donors) _donorOf[kv.Key] = kv.Value;
                 _log.Information($"UniversalPoses: {swaps.Count} borrowed animations across {_poses.EventKeys.Count} event poses (identical skeletons only; the rest are refitted).");
                 Apply();
                 _poses.Universal = _config.UniversalPoses;   // refresh the per-body lists now that donors are known
             });
-            Refit(refits, rigs, sklHash);
+            Refit(refits, rigs, sklHash, swaps);
         }
         catch (Exception e) { _log.Error(e, "UniversalPoses: building the swap list failed."); Status = "failed to build"; }
     }
@@ -147,7 +151,7 @@ public sealed class UniversalPoses : IDisposable
     /// New game version: every input is re-hashed and only the files whose inputs changed are regenerated. A new
     /// PapRetarget.Version regenerates everything; files no longer wanted are deleted.</summary>
     private void Refit(List<(int Body, string Key, IReadOnlyList<int> Have)> refits,
-                       Dictionary<int, PapRetarget.Rig> rigs, Dictionary<int, string> sklHash)
+                       Dictionary<int, PapRetarget.Rig> rigs, Dictionary<int, string> sklHash, Dictionary<string, string> swaps)
     {
         var sw = Stopwatch.StartNew();
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -224,12 +228,20 @@ public sealed class UniversalPoses : IDisposable
         catch (Exception e) { _log.Error(e, "UniversalPoses: the refit pass failed; cross-build poses stay unavailable."); }
         finally
         {
+            _log.Information($"UniversalPoses: refit pass done ({files.Count} files), handing them to Penumbra.");
+            // b62: on a cached launch this pass finishes in moments and its hand-over could run BEFORE Build's swap
+            // hand-over; it then saw no swap list and bailed silently, so no refit reached Penumbra (DM: a held fall
+            // stopped holding). Both hand-overs now share the one swap dictionary and either order works.
             _framework.RunOnFrameworkThread(() =>
             {
                 Refitting = false;
-                FinishProgress(failed == 0 || files.Count > 0);
+                try { FinishProgress(failed == 0 || files.Count > 0); }
+                catch (Exception e) { _log.Warning($"UniversalPoses: progress notice: {e.Message}"); }
                 Generating = false;
-                if (_disposed || _swaps == null) return;
+                if (_disposed) return;
+                try
+                {
+                _swaps ??= swaps;
                 foreach (var kv in files) _swaps[kv.Key] = kv.Value;
                 foreach (var kv in donors) { _donorOf[kv.Key] = kv.Value; _refitted.Add(kv.Key); }
                 RefitCache = (files.Count, bytes);
@@ -238,6 +250,8 @@ public sealed class UniversalPoses : IDisposable
                 if (_registered) { try { _remove.Invoke(Tag, Priority); } catch { /* re-added below */ } _registered = false; }
                 Apply();
                 _poses.Universal = _config.UniversalPoses;
+                }
+                catch (Exception e) { _log.Error(e, "UniversalPoses: handing the refits to Penumbra failed."); }
             });
         }
     }
