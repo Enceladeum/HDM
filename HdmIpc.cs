@@ -68,6 +68,11 @@ public sealed class DisguiseAtom
     /// FFXIVClientStructs' <c>WeaponModelId.Value</c> (Id | Type &lt;&lt; 16 | Variant &lt;&lt; 32).</summary>
     public ulong HandModel { get; set; }
 
+    /// <summary>(b69, no version bump: extra JSON member) With <see cref="Hand"/> == 2, a second prop in the OFF hand (a
+    /// quill in the main hand, a notepad in the off). 0 = none. HMS passes HDM's own atom JSON through, so it arrives;
+    /// an older HDM ignores the member and shows the main-hand prop only.</summary>
+    public ulong HandOff { get; set; }
+
     /// <summary>(MinorVersion 7) A Human puppet's outfit when the DM dressed it beyond its base NPC (HOutfits): the
     /// gear, dyes, facewear and face sections of its Glamourer state, deflated + base64 (<see cref="LookCodec"/>). Null =
     /// the base NPC's own look. Reset by a new base disguise (a fresh atom). The receiver applies it through Glamourer on
@@ -363,15 +368,17 @@ public sealed class HdmIpc : IDisposable
     /// prop (<paramref name="model"/> = packed WeaponModelId). STATE on the atom (disguised or not), so peers and
     /// late joiners see the cup / pipe / book, and the real weapon never appears in a held-item pose. Deduped:
     /// re-reporting the same hand (pose to pose with the same prop) emits nothing.</summary>
-    public void ReportHand(int? slot, byte hand, ulong model)
+    public void ReportHand(int? slot, byte hand, ulong model, ulong offModel = 0)
     {
         if (_disposed) return;
         var atom = slot is null ? _ownBody : (_puppets.TryGetValue(slot.Value, out var p) ? p.Atom : null);
         if (atom is null) return;
-        if (hand != 2) model = 0;
-        if (atom.Hand == hand && atom.HandModel == model) return;
+        if (hand is not (2 or 3)) model = 0;   // b69: was "hand != 2", which sent an off-hand prop (stand_read's book) as nothing
+        if (hand != 2) offModel = 0;
+        if (atom.Hand == hand && atom.HandModel == model && atom.HandOff == offModel) return;
         atom.Hand = hand;
         atom.HandModel = model;
+        atom.HandOff = offModel;
         atom.Epoch = ++_epoch;
         EmitDisguiseChanged(slot, atom);
     }
@@ -645,12 +652,13 @@ public sealed class HdmIpc : IDisposable
     /// <paramref name="prev"/> (null = no known hand state, so only a non-default hand acts).</summary>
     private void ApplyHand(ICharacter chara, DisguiseAtom? prev, DisguiseAtom atom)
     {
-        if (prev is not null && prev.Hand == atom.Hand && prev.HandModel == atom.HandModel) return;
+        if (prev is not null && prev.Hand == atom.Hand && prev.HandModel == atom.HandModel && prev.HandOff == atom.HandOff) return;
         if (prev is null && atom.Hand == 0) return;
         switch (atom.Hand)
         {
             case 1: _guise.SetPoseHand(chara); break;
-            case 2: _guise.SetPoseHand(chara, new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Value = atom.HandModel }); break;
+            case 2: _guise.SetPoseHand(chara, new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Value = atom.HandModel },
+                                       new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Value = atom.HandOff }); break;
             case 3: _guise.SetPoseHand(chara, default, new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Value = atom.HandModel }); break; // b29: off hand
             default: _guise.RestorePoseHand(chara); break;
         }

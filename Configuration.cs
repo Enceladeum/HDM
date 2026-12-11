@@ -34,6 +34,15 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>b29 "Hold emote": one-shot library poses pause on their last frame (a fall stays down) instead of
     /// returning to idle. Released by moving or Reset to Normal.</summary>
     public bool HoldEmote { get; set; } = true;
+    /// <summary>b63: an expression stays on the face until another one, Clear face, or Reset to Normal.</summary>
+    public bool HoldExpression { get; set; } = true;
+#if HDM_LIVEPOSE
+    /// <summary>b68 (testing): while one of HDM's poses holds on your own body, put it on the appearance-sync bus as a
+    /// LivePose pose, so synced players with SimpleHeels see it without HDM. Off by default.</summary>
+    public bool ShareLivePose { get; set; } = false;
+    /// <summary>b68 (testing): with ShareLivePose on, also share the head turn of /facecamera.</summary>
+    public bool ShareFaceCamera { get; set; } = true;
+#endif
 
     /// <summary>b31 (experimental): play every NPC event pose on every adult body by borrowing another body's animation
     /// when this one has none (UniversalPoses, no Penumbra).</summary>

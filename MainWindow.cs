@@ -56,7 +56,7 @@ public sealed partial class MainWindow : Window, IDisposable
     // The whole apparatus is gated behind HDM_TESTING (defined only on a Debug build — see HDM.csproj), so
     // the public Release build compiles the plain "HDM v<Version>" header with no b-tag. The
     // testing identity therefore auto-normalizes on promotion; there is nothing to strip by hand.
-    private const int InternalBuild = 62;
+    private const int InternalBuild = 78;
 #endif
 
     private readonly MobIndex _index;
@@ -80,6 +80,9 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly PossessionService _possession; // Task #40: drive a spawned puppet (Spawn tab toggle/Release + overlay)
     private readonly HdmIpc _ipc;
     private readonly MonikerIpc _moniker;
+#if HDM_LIVEPOSE
+    public Func<string>? LivePoseStatus { get; set; }   // b68: the share-poses line in Config
+#endif
     private readonly AccentPalette _accent; // theme accent engine (Config tab; syncs to HM-Sync when detected)
     private readonly Configuration _config;
     private readonly IDalamudPluginInterface _pi;
@@ -347,13 +350,14 @@ public sealed partial class MainWindow : Window, IDisposable
     /// <summary>Put a prop (or, with null, nothing) in the subject's hand for a pose AND report it, so peers and
     /// late joiners see the same cup / pipe / book (IPC Minor 6). The single hand-change funnel with
     /// <see cref="HandRestore"/>.</summary>
-    private void HandSet(ICharacter target, FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId? prop, bool offHand = false)
+    private void HandSet(ICharacter target, FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId? prop, bool offHand = false,
+        FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId? second = null)
     {
         if (offHand && prop is { } o) _guise.SetPoseHand(target, default, o);
-        else _guise.SetPoseHand(target, prop ?? default);
-        // Hand: 1 empty, 2 prop in the main hand, 3 (b29) prop in the off hand.
+        else _guise.SetPoseHand(target, prop ?? default, second ?? default);   // b69: a second prop goes in the off hand
+        // Hand: 1 empty, 2 prop in the main hand (+ HandOff in the off hand, b69), 3 (b29) prop in the off hand.
         if (TrySyncSubject(target, out var slot))
-            _ipc.ReportHand(slot, prop is null ? (byte)1 : offHand ? (byte)3 : (byte)2, prop?.Value ?? 0);
+            _ipc.ReportHand(slot, prop is null ? (byte)1 : offHand ? (byte)3 : (byte)2, prop?.Value ?? 0, offHand ? 0 : second?.Value ?? 0);
     }
 
     /// <summary>Give the subject its real weapon back after a pose, and tell peers (no-op if no pose took it).</summary>
@@ -2631,7 +2635,7 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         // First visit lands on Favourites once something is bookmarked, else on the first real section.
         if (!rail.Any(r => r.Id == _animSection))
-            _animSection = _config.AnimFavourites.Count > 0 ? sections[0].Name : sections[subjectIsHuman ? 3 : 1].Name;
+            _animSection = _config.AnimFavourites.Count > 0 ? sections[0].Name : sections[subjectIsHuman ? 4 : 1].Name;   // All poses
 
         var paneH = MathF.Max(260f, ImGui.GetContentRegionAvail().Y);
         var lineH = ImGui.GetTextLineHeight();
@@ -2670,6 +2674,7 @@ public sealed partial class MainWindow : Window, IDisposable
             case "Favourites": DrawFavouritesPane(target, subjectIsHuman, subjectGuise, body); break;
             case "Search all": DrawSearchAllPane(target, body); break;
             case "Emotes":     DrawEmotesPane(target); break;
+            case "Expressions": DrawExpressionsPane(target); break;
             case "All poses":  DrawPosesPane(target, body, null); break;
             case "Job skills": DrawSkillsPane(target); break;
             case "Basics":     DrawBasicsPane(target, subjectIsHuman, subjectGuise); break;
@@ -2686,7 +2691,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private static readonly (string Name, FontAwesomeIcon Glyph)[] HumanSections =
     [
         ("Favourites", FontAwesomeIcon.Star), ("Search all", FontAwesomeIcon.Search),
-        ("Emotes", FontAwesomeIcon.Smile), ("All poses", FontAwesomeIcon.StreetView),
+        ("Emotes", FontAwesomeIcon.Smile), ("Expressions", FontAwesomeIcon.GrinBeam), ("All poses", FontAwesomeIcon.StreetView),
         ("Job skills", FontAwesomeIcon.HandRock), ("All timelines", FontAwesomeIcon.Feather),
     ];
     private const string PoseSectionPrefix = "pose:";
@@ -2948,18 +2953,18 @@ public sealed partial class MainWindow : Window, IDisposable
         var donor = _ctxBody > 0 ? porter.DonorFor(_ctxBody, e.Key) : 0;
         if (donor == 0) return line;
         var how = porter.IsRefit(_ctxBody, e.Key) ? ", refitted to this body's proportions" : "";
-        return line + $"\nThis body borrows it from {UniversalPoses.BodyName(donor)}{how}" + (porter.Active ? "" : " (Universal poses is off)");
+        return line + $"\nThis body borrows it from {UniversalPoses.BodyName(donor)}{how}" + (porter.Active ? "" : " (still loading)");
     }
 
     private RowView PoseView(LibEntry e, string group, bool showGroup)
     {
         var holdEnd = HoldsEnding(e);
         var holds = e.Play != PosePlay.Once || holdEnd;
-        var hand = _config.PoseHand == "auto" && e.Prop != null ? e.Prop.Name.ToLowerInvariant() : "";
+        var hand = _config.PoseHand == "auto" && e.Prop != null ? e.Prop.Label.ToLowerInvariant() : "";
         var sub = showGroup ? (hand.Length > 0 ? $"{group} · {hand}" : group) : hand;
         var tip = (holdEnd ? "Plays once, then holds its ending until you move or Reset to Normal." : ModeText(e.Play))
                   + (e.Note.Length > 0 ? $"\n{e.Note}" : "")
-                  + (e.Prop != null ? $"\nAuto-prop: {e.Prop.Name}" : "") + NativeBodiesLine(e) + $"\n{group} · {e.Key} · {e.Id}";
+                  + (e.Prop != null ? $"\nAuto-prop: {e.Prop.Label}" : "") + NativeBodiesLine(e) + $"\n{group} · {e.Key} · {e.Id}";
         return new RowView(e.Name, 0, GroupGlyph(group), holds ? "holds" : "once", holds, tip, sub, $"pose:{e.Id}");
     }
 
@@ -2981,6 +2986,35 @@ public sealed partial class MainWindow : Window, IDisposable
         var rows = _timeline.Emotes.Where(t =>
                 (mode == "All emotes" || (mode == "Holds") == (t.EmoteConditionMode != 0)) && Matches(t.Name, t.Key)).ToList();
         DrawRows("##emoterows", rows, EmoteView, t => { if (target != null) TriggerTimeline(t, target); });
+    }
+
+    // ---- b63 facial expressions ----
+
+    private RowView FaceView(TimelineRow t)
+    {
+        var hold = _config.HoldExpression;
+        return new RowView(t.Name, t.Icon, FontAwesomeIcon.GrinBeam, hold ? "holds" : "once", hold,
+            (hold ? "Stays on the face until another expression, Clear face, or Reset to Normal." : "Plays once on the face.") +
+            "\nThe body keeps doing whatever it does." + $"\n{t.Key} · {t.Id}", "", $"face:{t.Id}");
+    }
+
+    private void PlayFace(TimelineRow t, ICharacter c) => _anim.PlayFace(c, (ushort)t.Id, _config.HoldExpression);
+
+    private void DrawExpressionsPane(ICharacter? target)
+    {
+        var hold = _config.HoldExpression;
+        if (ImGui.Checkbox("Hold expression", ref hold)) { _config.HoldExpression = hold; _pi.SavePluginConfig(_config); }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("On: the expression stays until you pick another, Clear face, or Reset to Normal.\nOff: it plays once and the face goes back to normal.");
+        ImGui.SameLine();
+        var noFace = target == null || !_anim.HasFace(target.ObjectIndex);
+        if (noFace) ImGui.BeginDisabled();
+        if (ImGui.Button("Clear face") && target != null) _anim.ClearFace(target);
+        if (noFace) ImGui.EndDisabled();
+        ImGui.SameLine();
+        SearchBox(0f);
+        var rows = _timeline.Expressions.Where(t => Matches(t.Name, t.Key)).ToList();
+        DrawRows("##facerows", rows, FaceView, t => { if (target != null) PlayFace(t, target); });
     }
 
     /// <summary>A pose group (from the rail), or every pose when <paramref name="group"/> is null. Typing in the
@@ -3015,6 +3049,8 @@ public sealed partial class MainWindow : Window, IDisposable
         var items = new List<FavItem>();
         foreach (var t in _timeline.Emotes)
             if (Matches(t.Name, t.Key)) { var et = t; items.Add(new FavItem(EmoteView(et) with { Sub = "Emote" }, c => TriggerTimeline(et, c))); }
+        foreach (var t in _timeline.Expressions)
+            if (Matches(t.Name, t.Key)) { var ft = t; items.Add(new FavItem(FaceView(ft) with { Sub = "Expression" }, c => PlayFace(ft, c))); }
         foreach (var g in _poses.PosesFor(body))
             foreach (var e in g.Items)
                 if (Matches(e.Name)) { var pe = e; items.Add(new FavItem(PoseView(pe, GroupDisplay(g.Name), showGroup: true), c => PlayLibEntry(pe, c, skill: false))); }
@@ -3100,6 +3136,9 @@ public sealed partial class MainWindow : Window, IDisposable
             case "emote" when human && ushort.TryParse(parts[1], out var er):
                 return _timeline.Emotes.FirstOrDefault(t => t.EmoteRowId == er) is { } et
                     ? new FavItem(EmoteView(et), c => TriggerTimeline(et, c)) : null;
+            case "face" when human && ushort.TryParse(parts[1], out var fid):
+                return _timeline.Expressions.FirstOrDefault(t => t.Id == fid) is { } ft
+                    ? new FavItem(FaceView(ft), c => PlayFace(ft, c)) : null;
             case "pose" when human && ushort.TryParse(parts[1], out var pid):
                 foreach (var g in _poses.PosesFor(body))
                     if (g.Items.FirstOrDefault(e => e.Id == pid) is { } pe)
@@ -3153,6 +3192,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if (human)
         {
             if (_timeline.Emotes.FirstOrDefault(t => Eq(t.Name)) is { } em) return $"emote:{em.EmoteRowId}";
+            if (_timeline.Expressions.FirstOrDefault(t => Eq(t.Name) && t.Cat == "face1") is { } fe) return $"face:{fe.Id}";
             foreach (var g in _poses.PosesFor(body))
                 if (g.Items.FirstOrDefault(e => Eq(e.Name)) is { } pe) return $"pose:{pe.Id}";
             foreach (var j in _poses.JobSkills)
@@ -3281,16 +3321,18 @@ public sealed partial class MainWindow : Window, IDisposable
 
     /// <summary>Dress the hand for a pose per the picker: weapon = give it back; nothing = empty; auto = the
     /// entry's own prop else empty; a specific prop = that prop.</summary>
-    private void ApplyHand(ICharacter target, LibEntry? e)
+    private HandProp? ApplyHand(ICharacter target, LibEntry? e)
     {
         var m = _config.PoseHand;
-        if (m == "weapon") { HandRestore(target); return; }
+        if (m == "weapon") { HandRestore(target); return null; }
         HandProp? prop = m == "auto" ? e?.Prop
                        : m.StartsWith("prop:", StringComparison.Ordinal) ? _poses.Props.FirstOrDefault(p => PropKey(p) == m)
                        : null;
-        if (prop == null) { HandSet(target, null); return; }
+        if (prop == null) { HandSet(target, null); return null; }
         HandSet(target, new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId
-            { Id = prop.Set, Type = prop.Base, Variant = prop.Variant }, prop.OffHand);
+            { Id = prop.Set, Type = prop.Base, Variant = prop.Variant }, prop.OffHand,
+            prop.Second is { } o ? new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Id = o.Set, Type = o.Base, Variant = o.Variant } : null);
+        return prop;
     }
 
     /// <summary>Play a library entry through the tab's funnels (hold = Loop + held-loop report; intro-hold =
@@ -3323,13 +3365,14 @@ public sealed partial class MainWindow : Window, IDisposable
         return _sitEmote;
     }
 
-    private void PlayLibEntryNow(LibEntry e, ICharacter target, bool skill)
+    private void PlayLibEntryNow(LibEntry e, ICharacter target, bool skill, bool again = false)
     {
         // b30 diagnostic (race-glamour bug): which body the pose was played on and where its animation file comes from.
         var body = PoseLibrary.BodyOf(target);
         _log.Information($"Anim[lib] {e.Name} ({e.Key} {e.Id}) on obj#{target.ObjectIndex} body c{body:D4}, chain [{string.Join(",", _poses.BodyChain(body))}], has={_poses.HasAnimation(body, e.Id)}");
+        HandProp? prop = null;
         if (skill) HandRestore(target);
-        else { _lastPose = e; ApplyHand(target, e); }
+        else if (!again) { _lastPose = e; prop = ApplyHand(target, e); }
         switch (e.Play)
         {
             case PosePlay.Once when HoldsEnding(e) && _poses.ClipSeconds(e) is > 0.1f and var secs:
@@ -3337,6 +3380,13 @@ public sealed partial class MainWindow : Window, IDisposable
             case PosePlay.Hold:      _anim.Loop(target, e.Id);                   ReportHeldLoop(target, e.Id);     break;
             case PosePlay.IntroHold: _anim.PlaySequence(target, e.Id, e.HoldId); ReportHeldLoop(target, e.HoldId, e.Id); break;
             default:                 _anim.PlayOnce(target, e.Id);               ReportOneShot(target, e.Id);      break;
+        }
+        // b73: an animated prop (a book that opens, the fish call fish) must be in the hand when the pose starts.
+        if (prop != null)
+        {
+            var main = !prop.OffHand && _poses.PropAnimates(prop);
+            var off = (prop.OffHand && _poses.PropAnimates(prop)) || (prop.Second is { } s2 && _poses.PropAnimates(s2));
+            if (main || off) _anim.AfterPropsLoaded(target, main, off, () => PlayLibEntryNow(e, target, skill, again: true));
         }
     }
 
@@ -3666,25 +3716,42 @@ public sealed partial class MainWindow : Window, IDisposable
         ImGui.Spacing();
         if (_poses.Porter is { } porter)
         {
-            var uni = _config.UniversalPoses;
-            if (ImGui.Checkbox("Universal poses: every pose on every race", ref uni))
-            {
-                porter.SetEnabled(uni);
-                _pi.SavePluginConfig(_config);
-            }
+            // b72 (DM): a stock feature, always on; no checkbox.
+            ImGui.TextUnformatted("Every pose on every race");
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Many NPC poses ship for only a few races (adjust cap: male Midlander and male Elezen).\n" +
-                                 "On: a body without its own animation borrows the closest race's, through a temporary\n" +
+                                 "A body without its own animation borrows the closest race's, through a temporary\n" +
                                  "Penumbra mod, for every character on your screen (you, puppets, peers running HDM).\n" +
                                  "Borrowed from a body with other proportions (even the other sex), a pose is refitted\n" +
                                  "to this body's bone lengths from your own game files, once per game patch, into HDM's\n" +
-                                 "config folder. Game files are never changed; the mod goes away when HDM unloads.\n" +
-                                 "Off: only poses this body has its own animation for are listed.");
+                                 "config folder. Game files are never changed; the mod goes away when HDM unloads.");
             ImGui.SameLine();
             var refit = porter.Refitting ? " · refitting other builds…"
-                : porter.RefitCache.Files > 0 ? $" ({porter.RefitCache.Files} refitted, {porter.RefitCache.Bytes / 1048576.0:0} MB)" : "";
+                : porter.RefitCache.Files > 0 ? $" ({porter.RefitCache.Files} refitted files, {porter.RefitCache.Bytes / 1048576.0:0.#} MB)" : "";
             ImGui.TextDisabled(porter.Active ? $"active · {porter.Rewrites} borrowed animations{refit}" : porter.Status);
         }
+        ImGui.Spacing();
+#if HDM_LIVEPOSE
+        {
+            var share = _config.ShareLivePose;
+            if (ImGui.Checkbox("Share my held poses with synced players", ref share)) { _config.ShareLivePose = share; _pi.SavePluginConfig(_config); }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("When one of HDM's poses holds still on you (a fall that stays down, a sit, a lean), it is sent as a\n" +
+                                 "LivePose pose through SimpleHeels, so players synced with you see it. They need SimpleHeels with\n" +
+                                 "LivePose, not HDM. About a second late, so moving animations are not sent; it clears when you move\n" +
+                                 "or reset. Your own body only, not puppets. While it shares, it replaces any LivePose pose of yours.");
+            using (new Disabled(!share))
+            {
+                ImGui.Indent();
+                var face = _config.ShareFaceCamera;
+                if (ImGui.Checkbox("Also share /facecamera", ref face)) { _config.ShareFaceCamera = face; _pi.SavePluginConfig(_config); }
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip("Your head turn toward the camera reaches synced players too (they see it snap, not turn).");
+                ImGui.Unindent();
+            }
+            if (LivePoseStatus != null) ImGui.TextDisabled(LivePoseStatus());
+        }
+#endif
         ImGui.Spacing();
 
         ImGui.Spacing();

@@ -28,6 +28,38 @@ public sealed class NpcData
     private readonly IDataManager _data;
     private readonly IPluginLog _log;
 
+    /// <summary>b78: the local player's equipped main/off-hand weapon models (glamour applied, dyes kept), from the
+    /// inventory and the Item sheet; null if unavailable.</summary>
+    public unsafe (FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId Main, FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId Off)? EquippedWeapons()
+    {
+        try
+        {
+            var inv = FFXIVClientStructs.FFXIV.Client.Game.InventoryManager.Instance();
+            if (inv == null) return null;
+            var c = inv->GetInventoryContainer(FFXIVClientStructs.FFXIV.Client.Game.InventoryType.EquippedItems);
+            if (c == null) return null;
+            var items = _data.GetExcelSheet<Lumina.Excel.Sheets.Item>();
+            FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId Model(int slot, bool sub)
+            {
+                var it = c->GetInventorySlot(slot);
+                if (it == null || it->ItemId == 0) return default;
+                var id = it->GetGlamourId() != 0 ? it->GetGlamourId() : it->ItemId;
+                if (items.GetRowOrDefault(id) is not { } row) return default;
+                var v = sub ? row.ModelSub : row.ModelMain;
+                if (v == 0) return default;
+                var m = new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Value = v };
+                m.Stain0 = it->GetStain(0); m.Stain1 = it->GetStain(1);
+                return m;
+            }
+            // Slot 0 = main hand, 1 = off hand; a two-part weapon (e.g. fists, rapier+focus) keeps its off part in ModelSub.
+            var main = Model(0, false);
+            var off = Model(1, false);
+            if (off.Value == 0) off = Model(0, true);
+            return (main, off);
+        }
+        catch (Exception e) { _log.Warning($"NpcData: equipped weapons unavailable ({e.Message})"); return null; }
+    }
+
     public NpcData(IDataManager data, IPluginLog log)
     {
         _data = data;

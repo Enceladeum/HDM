@@ -22,7 +22,11 @@ public sealed record LibEntry(string Name, PosePlay Play, ushort Id, ushort Hold
 
 /// <summary>A hand prop: a weapon-slot model (Set/Base/Variant) loaded into the main hand while posing — the way
 /// the game's own cutscene props work. From Data/props.csv (Anamnesis, MIT).</summary>
-public sealed record HandProp(string Name, ushort Set, ushort Base, ushort Variant, bool OffHand = false);
+public sealed record HandProp(string Name, ushort Set, ushort Base, ushort Variant, bool OffHand = false, HandProp? Second = null)
+{
+    /// <summary>b69: the main-hand prop and, when the pose holds two things (a quill and a notepad), the off-hand one.</summary>
+    public string Label => Second == null ? Name : $"{Name} + {Second.Name}";
+}
 
 /// <summary>A named group of entries ("Hurt & collapse", "Dragoon (DRG)").</summary>
 public sealed record LibGroup(string Name, IReadOnlyList<LibEntry> Items, uint JobId = 0);
@@ -376,6 +380,15 @@ public sealed class PoseLibrary
     /// <summary>b42: does this timeline's animation spawn a visual effect of its own (a C012 node pointing at an .avfx
     /// inside the pap)? Such effects outlive an interrupted clip (touch ele shock's lightning stayed until a map change),
     /// so AnimationService redraws the actor when it releases one. Read once per id from the first body that ships it.</summary>
+    /// <summary>b73: the prop is an animated model (its weapon set ships its own animation file, e.g. a book that opens).</summary>
+    public bool PropAnimates(HandProp p)
+    {
+        if (_propAnim.TryGetValue(p.Set, out var a)) return a;
+        try { a = _data.FileExists($"chara/weapon/w{p.Set:D4}/animation/a0001/wp_common/resident/weapon.pap"); } catch { a = false; }
+        return _propAnim[p.Set] = a;
+    }
+    private readonly Dictionary<ushort, bool> _propAnim = new();
+
     public bool HasEffect(ushort id)
     {
         if (_hasEffect.TryGetValue(id, out var hit)) return hit;
@@ -481,6 +494,16 @@ public sealed class PoseLibrary
                 list.Add(p);
                 _propByName.TryAdd(name, p);
             }
+            // b77: book models the game ships but props.csv doesn't list (w9002 b5..b8, no NPC uses them): offered in the In
+            // hand picker so the DM can see whether one is an open book made for the book poses' attach point.
+            foreach (var bb in new ushort[] { 5, 6, 7, 8 })
+            {
+                var name = $"Book w9002 b{bb}";
+                if (list.Any(x => x.Set == 9002 && x.Base == bb) || !_data.FileExists($"chara/weapon/w9002/obj/body/b{bb:D4}/model/w9002b{bb:D4}.mdl")) continue;
+                var p = new HandProp(name, 9002, bb, 1);
+                list.Add(p);
+                _propByName.TryAdd(name, p);
+            }
             log.Information($"PoseLibrary: {list.Count} hand props from {path}");
         }
         catch (Exception e) { log.Warning($"PoseLibrary: no hand props ({e.Message})."); }
@@ -498,6 +521,8 @@ public sealed class PoseLibrary
         //   stand_with_book, chair_read: the same book, main hand. arcanist_reading: an Arcanist book weapon, main hand.
         //   stand_read2 has no NPC or quest using it; it takes stand_read's pairing.
         ["stand_read"] = "Thick Book 1|off", ["stand_read2"] = "Thick Book 1|off",
+        // b78: its two NPCs hold the thick book (two variants, so the tally's noise floor drops it); "book" gave Open Book.
+        ["magic_take_book"] = "Thick Book 1",
         ["stand_with_book"] = "Thick Book 1", ["chair_read"] = "Thick Book 1",
         ["arcanist_reading"] = "w1709 b1 v1=Arcanist grimoire",
         ["look_front_glasses"] = "Opera Glasses", ["look_up_glasses"] = "Opera Glasses",
@@ -525,6 +550,20 @@ public sealed class PoseLibrary
         ["bt_necklace_gaia"] = "Necklace", ["bt_necklace_ryne"] = "Necklace",
         ["guard_sasumata"] = "Pole", ["sasumata_action"] = "Pole", ["dagger_touch"] = "Knife",
         ["chair_cardgame"] = "Card Spread", ["cardgame"] = "Card Spread",
+    };
+
+    // b74: DM-observed fixes that beat even the NPCs' pairing (the NPC data is right about the model but the result looks
+    // wrong in HDM). Same spec format as PropOverrides.
+    private static readonly Dictionary<string, string> PropFixes = new(StringComparer.Ordinal)
+    {
+        // The NPC's fish (w9091) is an animated model that shows nothing when HDM puts it in the hand; a plain fish model.
+        ["fish_call"] = "Large Fish",
+        // (b78: the book poses' open-book stand-ins are gone; the pose's own timeline commands decide, see PropFromTimeline.)
+        // b75: the game's own animated chef prop (Cooking Items w9017 b2, with a cbfw_base_chef clip); the NPC tally kept
+        // a lone spoon, the commonest single item, and the off hand shook air.
+        ["chef"] = "Cooking Items",
+        // No NPC stands in it; the word rule gave a lantern to the hand that paints. A brush, and the paper lantern in the other.
+        ["lantern_drawing"] = "Hingan Brush + Unlit Paper Lantern",
     };
 
     private static readonly (string[] Words, string Prop)[] AutoPropRules =
@@ -570,6 +609,10 @@ public sealed class PoseLibrary
     private HandProp? ParseOverride(string spec)
     {
         if (spec.Length == 0) return null;
+        // b75: "Main + Off" = one prop per hand.
+        var plus = spec.IndexOf(" + ", StringComparison.Ordinal);
+        if (plus > 0 && ParseOverride(spec[..plus]) is { } a && ParseOverride(spec[(plus + 3)..].Replace("|off", "") + "|off") is { } b)
+            return a with { OffHand = false, Second = b };
         var off = spec.EndsWith("|off", StringComparison.Ordinal);
         if (off) spec = spec[..^4];
         var m = ModelSpec.Match(spec);
@@ -577,6 +620,63 @@ public sealed class PoseLibrary
             ? new HandProp(m.Groups[4].Value, ushort.Parse(m.Groups[1].Value), ushort.Parse(m.Groups[2].Value), ushort.Parse(m.Groups[3].Value))
             : _propByName.GetValueOrDefault(spec);
         return p == null ? null : off ? p with { OffHand = true } : p;
+    }
+
+    // b78 (DM: "the game knows and uses them flawlessly, so there must be a lever"). A pose's PAP carries its own timeline,
+    // and in it the game's commands for the held object (entry layouts from VFXEditor's TMB format, read only):
+    //   C031 "Summon Animation" {id i16, time i16, duration i32, unk i32, WeaponTimeline u16, target u16 (0 main, 1 off)}:
+    //        plays a WeaponTimeline animation on the prop (magic_stand_read plays weapon/event_base/event_base_stand_read,
+    //        the clip that opens the book).
+    //   C014 "Weapon Position" {id, time, enabled i32, unk i32, position i32 (4 = n_throw), control i32 (0 main, 1 off)}:
+    //        moves the prop to another attach point.
+    // Both name the HAND the prop must be in. A C031 also names the model it was made for: the prop of the pose whose
+    // weapon animation it borrows. With the right model in the right hand, the game runs both commands itself.
+    private readonly Dictionary<string, (HandProp Model, bool OffHand)?> _timelineProp = new(StringComparer.Ordinal);
+    private static readonly int[] PapBodies = [101, 201, 301, 401, 501, 601, 701, 801, 901, 1001, 1101, 1201, 1301, 1401, 1501, 1601, 1701, 1801];
+
+    private (HandProp Model, bool OffHand)? PropFromTimeline(string key, Func<string, HandProp?> propOf)
+    {
+        if (_timelineProp.TryGetValue(key, out var hit)) return hit;
+        (HandProp, bool)? result = null;
+        try
+        {
+            byte[]? d = null;
+            foreach (var b in PapBodies)
+                if ((d = _data.GetFile($"chara/human/c{b:D4}/animation/a0001/bt_common/{key}.pap")?.Data) != null) break;
+            if (d != null && d.Length > 26)
+            {
+                int? hand = null; string? borrowed = null;
+                var wts = _data.GetExcelSheet<Lumina.Excel.Sheets.WeaponTimeline>();
+                for (var o = BitConverter.ToInt32(d, 22); o + 24 <= d.Length; o++)
+                {
+                    if (d[o] != 'C' || d[o + 1] != '0') continue;
+                    var magic = System.Text.Encoding.ASCII.GetString(d, o, 4);
+                    var size = BitConverter.ToInt32(d, o + 4);
+                    if (magic == "C031" && size == 0x18)
+                    {
+                        var wt = BitConverter.ToUInt16(d, o + 20);
+                        var tg = BitConverter.ToUInt16(d, o + 22);
+                        if (tg <= 1) hand = tg;
+                        var file = wts.GetRowOrDefault(wt)?.File.ExtractText() ?? "";
+                        if (file.StartsWith("weapon/", StringComparison.Ordinal)) borrowed = file["weapon/".Length..];
+                    }
+                    else if (magic == "C014" && size == 0x1C)
+                    {
+                        var ctl = BitConverter.ToInt32(d, o + 24);
+                        if (ctl is 0 or 1 && BitConverter.ToInt32(d, o + 12) != 0) hand ??= ctl;
+                    }
+                }
+                if (hand is { } h)
+                {
+                    var model = borrowed != null && borrowed != key ? propOf(borrowed) : null;
+                    model ??= propOf(key);
+                    if (model != null) result = (model with { Second = null }, h == 1);
+                }
+            }
+        }
+        catch (Exception e) { _log?.Debug($"PoseLibrary: timeline commands of {key} unreadable ({e.Message})"); }
+        _timelineProp[key] = result;
+        return result;
     }
 
     /// <summary>The prop stem of a timeline key: the leaf without event_/event_base_ and _start/_loop.</summary>
@@ -604,8 +704,9 @@ public sealed class PoseLibrary
             var nameByModel = new Dictionary<(ushort, ushort, ushort), string>();
             foreach (var p in Props) nameByModel.TryAdd((p.Set, p.Base, p.Variant), p.Name);
 
-            // stem -> (npc count, model -> (main count, off count))
-            var tally = new Dictionary<string, (int Npcs, Dictionary<(ushort, ushort, ushort), (int Main, int Off)> Models)>(StringComparer.Ordinal);
+            // stem -> (npc count, what each NPC holds as a PAIR (main, off), each a prop model or none). b69: tallied as pairs,
+            // so a pose whose NPCs hold a quill AND a notepad gets both (it used to keep only the commoner of the two).
+            var tally = new Dictionary<string, (int Npcs, Dictionary<((ushort, ushort, ushort)? Main, (ushort, ushort, ushort)? Off), int> Pairs)>(StringComparer.Ordinal);
             var rows = 0;
             foreach (var row in data.GetExcelSheet<ENpcBase>())
             {
@@ -620,40 +721,44 @@ public sealed class PoseLibrary
                 var stem = StemOf(key);
                 if (!tally.TryGetValue(stem, out var t)) t = (0, new());
                 t.Npcs++;
-                Count(t.Models, main, offHand: false);
-                Count(t.Models, off, offHand: true);
+                var pair = (Prop(main), Prop(off));
+                if (pair.Item1 != null || pair.Item2 != null) t.Pairs[pair] = t.Pairs.GetValueOrDefault(pair) + 1;
                 tally[stem] = t;
                 rows++;
             }
 
+            var pairs = 0;
             foreach (var (stem, t) in tally)
             {
-                if (t.Models.Count == 0) continue;
-                var best = t.Models.OrderByDescending(kv => kv.Value.Main + kv.Value.Off).First();
-                var holders = best.Value.Main + best.Value.Off;
+                if (t.Pairs.Count == 0) continue;
+                var best = t.Pairs.OrderByDescending(kv => kv.Value).First();
+                var holders = best.Value;
                 // Noise floor: at least 2 NPCs and a fifth of the pose's NPCs hold it (a lone pose NPC counts).
                 if (t.Npcs > 1 && (holders < 2 || holders * 5 < t.Npcs)) continue;
-                var (set, bas, variant) = best.Key;
-                var name = nameByModel.GetValueOrDefault(best.Key) ?? $"w{set} b{bas} v{variant}";
-                result[stem] = new HandProp(name, set, bas, variant, OffHand: best.Value.Off > best.Value.Main);
+                HandProp Make((ushort, ushort, ushort) m, bool offHand)
+                    => new(nameByModel.GetValueOrDefault(m) ?? $"w{m.Item1} b{m.Item2} v{m.Item3}", m.Item1, m.Item2, m.Item3, OffHand: offHand);
+                var (bm, bo) = best.Key;
+                result[stem] = bm is { } mm && bo is { } oo ? Make(mm, false) with { Second = Make(oo, true) }
+                             : bm is { } m1 ? Make(m1, false)
+                             : Make(bo!.Value, true);
+                if (bm != null && bo != null) pairs++;
             }
+            log.Information($"PoseLibrary: {pairs} poses hold a prop in each hand.");
             log.Information($"PoseLibrary: {result.Count} pose props from {rows} world NPCs ({tally.Count} poses NPCs stand in).");
             foreach (var check in new[] { "stand_read", "stand_with_book", "chair_read", "chair_read_eat" })
                 if (tally.TryGetValue(check, out var ct))
                     log.Information($"PoseLibrary: check {check}: {ct.Npcs} NPCs; " +
-                                    string.Join(", ", ct.Models.OrderByDescending(kv => kv.Value.Main + kv.Value.Off).Take(3)
-                                        .Select(kv => $"w{kv.Key.Item1} b{kv.Key.Item2} v{kv.Key.Item3} main {kv.Value.Main} off {kv.Value.Off}")));
+                                    string.Join(", ", ct.Pairs.OrderByDescending(kv => kv.Value).Take(3)
+                                        .Select(kv => $"main {kv.Key.Main?.ToString() ?? "-"} off {kv.Key.Off?.ToString() ?? "-"} x{kv.Value}")));
         }
         catch (Exception e) { log.Warning($"PoseLibrary: NPC pose props unavailable ({e.Message}); using the word rules."); }
         return result;
 
-        static void Count(Dictionary<(ushort, ushort, ushort), (int Main, int Off)> models, ulong v, bool offHand)
+        static (ushort, ushort, ushort)? Prop(ulong v)
         {
             var set = (ushort)(v & 0xFFFF);
-            if (set < 9000 || set == 0xFFFF) return;   // empty, sentinel, or a real weapon (props are the w90xx sets)
-            var k = (set, (ushort)((v >> 16) & 0xFFFF), (ushort)((v >> 32) & 0xFFFF));
-            var c = models.GetValueOrDefault(k);
-            models[k] = offHand ? (c.Main, c.Off + 1) : (c.Main + 1, c.Off);
+            if (set < 9000 || set == 0xFFFF) return null;   // empty, sentinel, or a real weapon (props are the w90xx sets)
+            return (set, (ushort)((v >> 16) & 0xFFFF), (ushort)((v >> 32) & 0xFFFF));
         }
     }
 
@@ -664,12 +769,13 @@ public sealed class PoseLibrary
         HandProp? For(string key)
         {
             var stem = StemOf(key);
+            if (PropFixes.TryGetValue(stem, out var fix)) return ParseOverride(fix);
             if (_npcProps.TryGetValue(stem, out var npc))
             {
                 if (PropOverrides.TryGetValue(stem, out var hand) && ParseOverride(hand) is { } h
-                    && (h.Set, h.Base, h.Variant, h.OffHand) != (npc.Set, npc.Base, npc.Variant, npc.OffHand)
+                    && (h.Set, h.Base, h.Variant, h.OffHand, h.Second) != (npc.Set, npc.Base, npc.Variant, npc.OffHand, npc.Second)
                     && differ.Add(stem))
-                    _log?.Information($"PoseLibrary: {stem}: the NPCs hold {npc.Name} (w{npc.Set} b{npc.Base} v{npc.Variant}{(npc.OffHand ? " off" : "")}); the old hand-made pick was {h.Name}{(h.OffHand ? " off" : "")}.");
+                    _log?.Information($"PoseLibrary: {stem}: the NPCs hold {npc.Label} (w{npc.Set} b{npc.Base} v{npc.Variant}{(npc.OffHand ? " off" : "")}); the old hand-made pick was {h.Name}{(h.OffHand ? " off" : "")}.");
                 return npc;
             }
             if (PropOverrides.TryGetValue(stem, out var named)) return ParseOverride(named);
@@ -679,7 +785,23 @@ public sealed class PoseLibrary
                     return prop.Length > 0 && _propByName.TryGetValue(prop, out var p) ? p : null;
             return null;
         }
-        var outGroups = groups.Select(g => g with { Items = g.Items.Select(e => For(e.Key) is { } p ? e with { Prop = p } : e).ToList() }).ToList();
+        var byTimeline = 0;
+        HandProp? Final(string key)
+        {
+            var p = For(key);
+            var t = PropFromTimeline(key, For);
+            if (t is { } tp && (p == null || p.Second == null))
+            {
+                // The game's own command names the hand (and, through the borrowed weapon animation, the model it animates).
+                var model = p != null && p.Set == tp.Model.Set ? p : tp.Model;
+                var q = model with { OffHand = tp.OffHand, Second = null };
+                if (q != p) byTimeline++;
+                return q;
+            }
+            return p;
+        }
+        var outGroups = groups.Select(g => g with { Items = g.Items.Select(e => Final(e.Key) is { } p ? e with { Prop = p } : e).ToList() }).ToList();
+        _log?.Information($"PoseLibrary: {byTimeline} pose props set by the pose's own weapon commands (hand and animated model).");
         if (differ.Count > 0) _log?.Information($"PoseLibrary: {differ.Count} pose props now follow the NPCs instead of the old hand-made pick.");
         return outGroups;
     }

@@ -408,8 +408,20 @@ public sealed unsafe class GuiseService : IDisposable
         var idx = chara.ObjectIndex;
         var native = (CSCharacter*)chara.Address;
         if (!_poseHand.ContainsKey(idx))
-            _poseHand[idx] = new OrigWeapons(native->DrawData.Weapon(WeaponSlot.MainHand).ModelId,
-                                             native->DrawData.Weapon(WeaponSlot.OffHand).ModelId);
+        {
+            var om = native->DrawData.Weapon(WeaponSlot.MainHand).ModelId;
+            var oo = native->DrawData.Weapon(WeaponSlot.OffHand).ModelId;
+            // b78 (DM: after Reset, drawing the weapon showed the book): a prop still in the hand (a 9000-range set, left by
+            // an unload mid-pose) must never be remembered as the real weapon. For the local player, read the real one
+            // from the equipped gear (glamour included) instead.
+            if ((IsPropModel(om) || IsPropModel(oo)) && _objects.LocalPlayer is { } me && me.ObjectIndex == idx && _npc.EquippedWeapons() is { } eq)
+            {
+                _log.Information($"Guise[weapon] obj#{idx}: a prop ({om.Id}/{om.Type}, {oo.Id}/{oo.Type}) was in the hand; remembering the equipped weapon instead");
+                if (IsPropModel(om)) om = eq.Main;
+                if (IsPropModel(oo)) oo = eq.Off;
+            }
+            _poseHand[idx] = new OrigWeapons(om, oo);
+        }
         LoadWeaponsNow(idx, main, off);   // b29: a prop may go in the OFF hand (stand_read's book)
         // b36 (DM): a pose prop is a weapon-slot model, so the "display weapon" setting hid it on the DM's own screen
         // (peers' copies showed it). While a pose holds a REAL prop, show the slot; give the setting back when the
@@ -423,8 +435,73 @@ public sealed unsafe class GuiseService : IDisposable
         else if (!hasProp && _propForcedShown.Remove(idx)) native->DrawData.HideWeapons(true);
     }
 
+    private static bool IsPropModel(WeaponModelId m) => m.Id is >= 9000 and < 10000;
+
     // b36: actors whose weapon display HDM switched on for a pose prop (restored by RestorePoseHand / a prop-less pose).
     private readonly HashSet<int> _propForcedShown = new();
+
+#if HDM_TESTING
+    // b75 tuning: turn a hand prop in place. A weapon-slot model is its own CharacterBase attached to a hand bone; its
+    // Attach (ExecuteType 4) holds, per attachment, ChildTransform: the model's offset from that bone. Writing its
+    // rotation turns the prop. The original is kept per draw object so turns don't stack and "reset" restores it.
+    private readonly Dictionary<nint, FFXIVClientStructs.Havok.Common.Base.Math.QsTransform.hkQsTransformf> _propRest = new();
+
+    // b76: the game rewrites ChildTransform now and then (DM: the turned book "twitches" back), so a turn is HELD: re-written
+    // every frame while the same model sits in that slot. Key (actor, off hand); dropped when the model changes or on reset.
+    private sealed class PropTurn { public nint Draw; public System.Numerics.Quaternion Rot; public System.Numerics.Vector3 Pos; }
+    private readonly Dictionary<(int, bool), PropTurn> _propTurns = new();
+
+    private void ReassertPropTurns()
+    {
+        foreach (var k in new List<(int, bool)>(_propTurns.Keys))
+        {
+            var pt = _propTurns[k];
+            if (_objects[k.Item1] is not ICharacter c || c.Address == nint.Zero) { _propTurns.Remove(k); continue; }
+            var n = (CSCharacter*)c.Address;
+            var d = n->DrawData.Weapon(k.Item2 ? WeaponSlot.OffHand : WeaponSlot.MainHand).DrawData.DrawObject;
+            if (d == null || (nint)d != pt.Draw) { _propTurns.Remove(k); continue; }   // another model: its own rest applies
+            ref var at = ref ((FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase*)d)->Attach;
+            if (at.AttachmentCount < 1 || at.SkeletonBoneAttachments == null) continue;
+            ref var t = ref at.SkeletonBoneAttachments[0].ChildTransform;
+            t.Rotation.X = pt.Rot.X; t.Rotation.Y = pt.Rot.Y; t.Rotation.Z = pt.Rot.Z; t.Rotation.W = pt.Rot.W;
+            t.Translation.X = pt.Pos.X; t.Translation.Y = pt.Pos.Y; t.Translation.Z = pt.Pos.Z;
+        }
+    }
+
+    /// <summary>b76: turn (degrees) and shift (metres, in the prop's own rest frame) a hand prop from its rest, held every
+    /// frame until the model changes; null = back to rest.</summary>
+    public string RotateProp(ICharacter chara, bool offHand, System.Numerics.Vector3? degrees, System.Numerics.Vector3 shift = default)
+    {
+        if (chara.Address == nint.Zero) return "no actor";
+        var n = (CSCharacter*)chara.Address;
+        var d = n->DrawData.Weapon(offHand ? WeaponSlot.OffHand : WeaponSlot.MainHand).DrawData.DrawObject;
+        if (d == null) return $"nothing in the {(offHand ? "off" : "main")} hand";
+        var cb = (FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase*)d;
+        ref var at = ref cb->Attach;
+        if (at.AttachmentCount < 1 || at.SkeletonBoneAttachments == null) return $"the prop has no attachment (type {at.ExecuteType})";
+        ref var t = ref at.SkeletonBoneAttachments[0].ChildTransform;
+        if (!_propRest.TryGetValue((nint)d, out var rest)) _propRest[(nint)d] = rest = t;
+        var r0 = new System.Numerics.Quaternion(rest.Rotation.X, rest.Rotation.Y, rest.Rotation.Z, rest.Rotation.W);
+        var q = r0;
+        if (degrees is { } g)
+        {
+            var rad = g * (MathF.PI / 180f);
+            q = System.Numerics.Quaternion.Normalize(r0 * System.Numerics.Quaternion.CreateFromYawPitchRoll(rad.Y, rad.X, rad.Z));
+        }
+        var p0 = new System.Numerics.Vector3(rest.Translation.X, rest.Translation.Y, rest.Translation.Z);
+        var pos = p0 + System.Numerics.Vector3.Transform(shift, r0);
+        t.Rotation.X = q.X; t.Rotation.Y = q.Y; t.Rotation.Z = q.Z; t.Rotation.W = q.W;
+        t.Translation.X = pos.X; t.Translation.Y = pos.Y; t.Translation.Z = pos.Z;
+        if (degrees != null) _propTurns[(chara.ObjectIndex, offHand)] = new PropTurn { Draw = (nint)d, Rot = q, Pos = pos };
+        else _propTurns.Remove((chara.ObjectIndex, offHand));
+        var msg = $"{(offHand ? "off" : "main")}-hand prop: type {at.ExecuteType}, {at.AttachmentCount} attachment(s), offset " +
+                  $"({rest.Translation.X:0.###}, {rest.Translation.Y:0.###}, {rest.Translation.Z:0.###}), rest rotation " +
+                  $"({rest.Rotation.X:0.###}, {rest.Rotation.Y:0.###}, {rest.Rotation.Z:0.###}, {rest.Rotation.W:0.###}); " +
+                  (degrees is { } h ? $"turned by x {h.X:0} y {h.Y:0} z {h.Z:0} deg, shifted ({shift.X:0.###}, {shift.Y:0.###}, {shift.Z:0.###}) m" : "back to rest");
+        _log.Information($"Guise[proprot] obj#{chara.ObjectIndex} {msg}");
+        return msg;
+    }
+#endif
 
     /// <summary>Give back the weapons <see cref="SetPoseHand"/> took. No-op when no pose took them.</summary>
     public bool RestorePoseHand(ICharacter chara)
@@ -922,6 +999,9 @@ public sealed unsafe class GuiseService : IDisposable
     {
         DiagnoseSelf();
         ReassertOffsets();
+#if HDM_TESTING
+        if (_propTurns.Count != 0) ReassertPropTurns();
+#endif
         ReassertHidden();
         ReassertModel();
         if (_redraws.Count == 0) return;
@@ -1224,7 +1304,13 @@ public sealed unsafe class GuiseService : IDisposable
     public void Dispose()
     {
         // Plugin unload must leave no mutated game state behind.
-        try { RevertAll(); ClearAllOffsets(); ShowAllHidden(); }
+        try
+        {
+            // b78: hand back every pose prop, or the next load remembers the prop as the real weapon.
+            foreach (var idx in new List<int>(_poseHand.Keys))
+                if (_objects[idx] is ICharacter c) RestorePoseHand(c);
+            RevertAll(); ClearAllOffsets(); ShowAllHidden();
+        }
         catch (Exception e) { _log.Error(e, "Guise: RevertAll on dispose failed"); }
         _framework.Update -= OnUpdate;
         _clientState.TerritoryChanged -= OnTerritoryChanged;

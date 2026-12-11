@@ -14,7 +14,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Platforms>x64</Platforms>
-    <Version>1.0.9.1</Version>
+    <Version>1.0.10.0</Version>
 
     <!--
       HDMT testing-identity gate. A Debug build (what runs locally as a dev plugin) defines
@@ -33,6 +33,8 @@
     <!-- HDM_PREVIEW: the parked model preview (ModelPreview.cs), only for a Debug build that has the file, so a
          checkout without it builds in Debug too. -->
     <DefineConstants Condition="'$(Configuration)' == 'Debug' And Exists('ModelPreview.cs')">$(DefineConstants);HDM_PREVIEW</DefineConstants>
+    <!-- b78: the LivePose caster (F-17) is a testing item that doesn't ship; its references compile only where its file is. -->
+    <DefineConstants Condition="'$(Configuration)' == 'Debug' And Exists('LivePoseBridge.cs')">$(DefineConstants);HDM_LIVEPOSE</DefineConstants>
 
     <!--
       Manifest metadata lives here, NOT in a hand-written .json — the SDK
@@ -42,7 +44,7 @@
     <Name>HDM</Name>
     <InternalName>HDM</InternalName>
     <Author>The Enceladeum</Author>
-    <AssemblyVersion>1.0.9.1</AssemblyVersion>
+    <AssemblyVersion>1.0.10.0</AssemblyVersion>
     <Punchline>Wear any monster's face. Client-side mob disguises with a searchable catalog and animation triggers.</Punchline>
     <Description>A catalog of every mob in the game (16k+ models, 15.5k named) plus the full set of humanoid NPCs (Glamourer's NPC tab). Apply any mob's or NPC's look to yourself client-side (Brio-style ModelCharaId swap + redraw, or a Glamourer paint for humans), spawn disguised puppets, trigger action timelines for theatrics, and revert cleanly. Self-apply only, like Glamourer — never enforced on other players. Built for DM/event use — no mechanics, just the face.</Description>
     <RepoUrl>https://github.com/Enceladeum/HDM</RepoUrl>

@@ -557,12 +557,14 @@ public sealed unsafe class AnimationService : IDisposable
     // nothing is active (the common case), so this stays free until a replay or a sequence is running.
     private void OnUpdate(IFramework _)
     {
+        if (_faces.Count != 0) TickFaces();
         if (_replays.Count != 0) TickReplays();
         if (_sequences.Count != 0) TickSequences();
         if (_selfWatch.Count != 0) TickSelfWatch();
         if (_animLocked.Count != 0) TickSelfLock();
         if (_takeCheck.Count != 0) TickTakeCheck();
         if (_seatWait != null) TickSeatWait();
+        if (_propWaits.Count != 0) TickPropWaits();
         if (_endHolds.Count != 0) TickEndHolds();
     }
 
@@ -674,6 +676,37 @@ public sealed unsafe class AnimationService : IDisposable
     // wait for the seated mode plus ~0.8 s for the sit-down to land, then run it. Dropped if a newer HDM animation
     // took over, or if they sat and then stood again (moved off). If the game never seats them (no chair, refused),
     // the pose plays anyway after ~2.5 s where they stand.
+    // b73 (DM: books stay shut, the fish call fish is invisible): some props are animated models with their own skeleton
+    // and a clip named after the pose (the book w9002 has cbfw_base_stand_read, the fish w9091 cbfw_base_fish_call). The
+    // game starts that clip on the prop when the pose starts, but a prop HDM loads in the same frame isn't there yet. So,
+    // for such a prop, wait until its model is in the hand (+ a few frames for its animation file), then start the
+    // pose once more. Abandoned if anything else is played on the actor meanwhile (gen) or after ~3 s.
+    private sealed class PropWait { public Action Run = null!; public int Gen; public int Ticks; public int Ready; public bool Main, Off; }
+    private readonly Dictionary<int, PropWait> _propWaits = new();
+    public void AfterPropsLoaded(ICharacter chara, bool main, bool off, Action run)
+        => _propWaits[chara.ObjectIndex] = new PropWait { Run = run, Gen = _gen.GetValueOrDefault(chara.ObjectIndex), Main = main, Off = off };
+    private void TickPropWaits()
+    {
+        foreach (var idx in new List<int>(_propWaits.Keys))
+        {
+            var w = _propWaits[idx];
+            if (_objects[idx] is not ICharacter c || c.Address == nint.Zero || _gen.GetValueOrDefault(idx) != w.Gen) { _propWaits.Remove(idx); continue; }
+            var n = (CSCharacter*)c.Address;
+            static bool Loaded(CSCharacter* n, DrawDataContainer.WeaponSlot s)
+            {
+                var d = n->DrawData.Weapon(s).DrawData.DrawObject;
+                return d != null && ((FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase*)d)->Skeleton != null;
+            }
+            var ok = (!w.Main || Loaded(n, DrawDataContainer.WeaponSlot.MainHand)) && (!w.Off || Loaded(n, DrawDataContainer.WeaponSlot.OffHand));
+            if (ok) w.Ready++;
+            if (++w.Ticks > 180) { _propWaits.Remove(idx); _log.Information($"Anim[prop] obj#{idx}: animated prop never loaded; pose left as is"); continue; }
+            if (w.Ready < 6 || w.Ticks < 12) continue;   // the old model can still be in the slot for a few frames
+            _propWaits.Remove(idx);
+            _log.Information($"Anim[prop] obj#{idx}: animated prop in hand after {w.Ticks} frames; starting the pose again so it animates too");
+            w.Run();
+        }
+    }
+
     private sealed class SeatWait { public int Idx; public Action Run = null!; public int Gen; public int Ticks; public int Seated; }
     private SeatWait? _seatWait;
     public void AfterSeated(ICharacter chara, Action run)
@@ -992,6 +1025,7 @@ public sealed unsafe class AnimationService : IDisposable
         if (!riding) n->Timeline.TimelineSequencer.PlayTimeline(ResetBlend); // blend to idle (a rider's mount drives its own)
 
         ReleaseEndHold(chara.ObjectIndex, n);   // b28: un-pause a held ending's slot
+        if (HasFace(chara.ObjectIndex)) StartClearFace(n, chara.ObjectIndex);   // b63: Reset to Normal clears the face too
         var hadEffect = _effectOn.Remove(chara.ObjectIndex);   // b42: redraw away the pose's own effect below
         _speedPin.Remove(chara.ObjectIndex);    // stop the freeze pin re-asserting after an unstick
         _replays.Remove(chara.ObjectIndex);     // stop any full-timeline replay loop
@@ -1008,6 +1042,92 @@ public sealed unsafe class AnimationService : IDisposable
         {
             _log.Information($"Anim: obj#{chara.ObjectIndex} clearing a pose effect (redraw)");
             RedrawActor(chara.ObjectIndex, null);
+        }
+    }
+
+    // ---- b63 facial expressions: the face lane -----------------------------------------------------------------
+    // A face clip (facial/pose*) plays on its own sequencer slot while the body does anything else. Play it with
+    // PlayTimeline, note next frame which slot it landed on (logged once: the in-game answer to "which slot?"), and
+    // while held re-play it whenever that slot stops showing it (an emote's own face, blinking logic...). Clearing
+    // plays the straight face for ~30 frames, then empties the slot so the game's own face returns (a bare clear can
+    // leave some expressions stuck). Independent of the body: body plays and _gen bumps never touch it.
+    private sealed class FaceHold { public ushort Id; public bool Hold; public int Slot = -1; public ushort Seen; public int Ticks; public int Replays; public int Tries; public bool Clearing; }
+    private readonly Dictionary<int, FaceHold> _faces = new();
+    private const ushort StraightFace = 604;   // facial/pose/base
+    private const int DefaultFaceSlot = 2;
+
+    /// <summary>True while HDM holds (or is clearing) an expression on this actor.</summary>
+    public bool HasFace(int objectIndex) => _faces.TryGetValue(objectIndex, out var f) && !f.Clearing;
+
+    public void PlayFace(ICharacter chara, ushort id, bool hold)
+    {
+        var n = (CSCharacter*)chara.Address;
+        if (n == null || id == 0) return;
+        n->Timeline.TimelineSequencer.PlayTimeline(id);
+        _faces[chara.ObjectIndex] = new FaceHold { Id = id, Hold = hold };
+        _touched.Add(chara.ObjectIndex);
+        _log.Information($"Anim[face] obj#{chara.ObjectIndex} play {id} ({(hold ? "held" : "once")})");
+    }
+
+    public void ClearFace(ICharacter chara)
+    {
+        var n = (CSCharacter*)chara.Address;
+        if (n == null) return;
+        StartClearFace(n, chara.ObjectIndex);
+    }
+
+    private void StartClearFace(CSCharacter* n, int idx)
+    {
+        var slot = _faces.TryGetValue(idx, out var f) && f.Slot >= 0 ? f.Slot : DefaultFaceSlot;
+        n->Timeline.TimelineSequencer.PlayTimeline(StraightFace);
+        _faces[idx] = new FaceHold { Id = StraightFace, Slot = slot, Clearing = true };
+    }
+
+    private void TickFaces()
+    {
+        foreach (var idx in new List<int>(_faces.Keys))
+        {
+            var f = _faces[idx];
+            if (_objects[idx] is not ICharacter c || c.Address == nint.Zero) { _faces.Remove(idx); continue; }
+            var n = (CSCharacter*)c.Address;
+            var seq = &n->Timeline.TimelineSequencer;
+            var ids = seq->TimelineIds;
+            f.Ticks++;
+            if (f.Clearing)
+            {
+                if (f.Ticks < 30) continue;
+                seq->SetSlotTimeline((uint)f.Slot, 0);
+                _faces.Remove(idx);
+                _log.Information($"Anim[face] obj#{idx} cleared (slot {f.Slot} emptied after the straight face)");
+                continue;
+            }
+            if (f.Slot < 0)
+            {
+                for (var i = 0; i < ids.Length; i++) if (ids[i] == f.Id) { f.Slot = i; f.Seen = f.Id; break; }
+                var all = new StringBuilder();
+                for (var i = 0; i < ids.Length; i++) if (ids[i] != 0) all.Append($" [{i}]={ids[i]}");
+                if (f.Slot >= 0)
+                    _log.Information($"Anim[face] obj#{idx} {f.Id} landed on slot {f.Slot} after {f.Ticks} frames ({f.Tries} re-plays); slots:{all} mode={n->Mode} base={n->Timeline.BaseOverride}");
+                // b64 (DM: some expressions play "on and off"): face clips load on demand, and the game drops a play
+                // whose file isn't loaded yet (the b32 pose lesson). Re-play every 8 frames until it shows, ~2 s max.
+                else if (f.Ticks >= 120)
+                {
+                    _log.Information($"Anim[face] obj#{idx} {f.Id} never showed after {f.Tries} re-plays; slots:{all}. Dropping (this face may not have it)");
+                    _faces.Remove(idx);
+                }
+                else if (f.Ticks % 8 == 0)
+                {
+                    seq->PlayTimeline(f.Id);
+                    f.Tries++;
+                }
+                continue;
+            }
+            if (ids[f.Slot] == f.Seen) continue;
+            if (!f.Hold) { _faces.Remove(idx); continue; }     // a one-shot finished: the game's face is back
+            seq->PlayTimeline(f.Id);                             // held: take the face back
+            f.Replays++;
+            if (f.Replays is 1 or 10 or 100 or 1000)
+                _log.Information($"Anim[face] obj#{idx} {f.Id} re-played x{f.Replays} (slot {f.Slot} showed {ids[f.Slot]})");
         }
     }
 
@@ -1033,6 +1153,7 @@ public sealed unsafe class AnimationService : IDisposable
         _selfWatch.Remove(objectIndex);
         _endHolds.Remove(objectIndex);
         _effectOn.Remove(objectIndex);
+        _faces.Remove(objectIndex);
     }
 
     /// <summary>

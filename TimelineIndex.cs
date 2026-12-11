@@ -75,6 +75,11 @@ public sealed class TimelineIndex
     /// (Rule 1: one mechanism), so it loops/plays-once and is searchable with no bespoke path.</summary>
     public IReadOnlyList<TimelineRow> Emotes { get; }
 
+    /// <summary>b63: facial expressions (the face lane): every <c>facial/pose/*</c> and <c>facial/pose2/*</c> timeline,
+    /// named after the expression emote that plays it where one does. <see cref="TimelineRow.Cat"/> = "face1" / "face2"
+    /// (the two sets; what separates them is still to be measured in game).</summary>
+    public IReadOnlyList<TimelineRow> Expressions { get; }
+
     // mNNNN -> that skeleton's specials, in id order.
     private readonly Dictionary<string, List<TimelineRow>> _bySkel;
     private static readonly IReadOnlyList<TimelineRow> Empty = Array.Empty<TimelineRow>();
@@ -198,8 +203,9 @@ public sealed class TimelineIndex
         // Emotes come LIVE from the game's Emote sheet (not the offline CSVs) — small, stable, and it lets
         // the catalog track the client's own patch without a regen. Independent of the CSV load below and
         // self-guarded, so a sheet miss just yields an empty Emotes group, never a dead plugin.
-        var (emotes, emoteById) = LoadEmotes(data, log);
+        var (emotes, emoteById) = LoadEmotes(data, log, out var faceNames);
         Emotes = emotes;
+        Expressions = LoadExpressions(data, log, faceNames);
         _emoteById = emoteById;
 
         var dataDir = Path.Combine(pi.AssemblyLocation.DirectoryName!, "Data");
@@ -287,8 +293,10 @@ public sealed class TimelineIndex
     /// carries the "/point" text command when present so the Animations-tab search matches either the label
     /// or the slash-command. Self-guarded: a sheet failure logs and yields an empty list.
     /// </summary>
-    private static (List<TimelineRow> List, Dictionary<ushort, TimelineRow> ById) LoadEmotes(IDataManager data, IPluginLog log)
+    private static (List<TimelineRow> List, Dictionary<ushort, TimelineRow> ById) LoadEmotes(IDataManager data, IPluginLog log,
+        out Dictionary<string, (string Name, uint Icon)> faceNames)
     {
+        faceNames = new Dictionary<string, (string, uint)>(StringComparer.Ordinal);
         var list = new List<TimelineRow>(256);
         var byId = new Dictionary<ushort, TimelineRow>(512); // EmoteController.EmoteId -> row (the chat-mirror resolver)
         try
@@ -296,10 +304,18 @@ public sealed class TimelineIndex
             var seen = new HashSet<uint>(256);
             foreach (var e in data.GetExcelSheet<Emote>())
             {
-                var tid = e.ActionTimeline[0].RowId;       // standing/main animation; 0 = facial-only, skip
+                var tid = e.ActionTimeline[0].RowId;       // standing/main animation
                 if (tid == 0) continue;
                 var name = e.Name.ExtractText();
                 if (string.IsNullOrWhiteSpace(name)) continue;
+                // b63: an expression emote is NOT tid 0 (the old assumption): its [0] IS the face clip (facial/pose/*).
+                // Played through the body funnel it did nothing useful, so it leaves Emotes for the Expressions list.
+                var tlKey = e.ActionTimeline[0].ValueNullable?.Key.ExtractText() ?? "";
+                if (tlKey.StartsWith("facial/", StringComparison.Ordinal))
+                {
+                    faceNames.TryAdd(tlKey[(tlKey.LastIndexOf('/') + 1)..], (name, (uint)e.Icon));
+                    continue;
+                }
                 var cmd = e.TextCommand.IsValid ? e.TextCommand.Value.Command.ExtractText() : "";
                 var key = !string.IsNullOrEmpty(cmd) ? cmd : "emote/" + name.ToLowerInvariant().Replace(' ', '_');
                 // EmoteMode carries the CharacterModes ConditionMode + its row id. A persistent emote (/atease,
@@ -327,6 +343,60 @@ public sealed class TimelineIndex
             log.Error(e, "TimelineIndex: failed to load emotes (Emotes group will be empty)");
         }
         return (list, byId);
+    }
+
+    /// <summary>b63: every facial/pose and facial/pose2 timeline, named from the expression emotes (by the clip's last
+    /// path part, so set 2's "smile" gets Smile too) or prettified.</summary>
+    private static List<TimelineRow> LoadExpressions(IDataManager data, IPluginLog log, Dictionary<string, (string Name, uint Icon)> names)
+    {
+        var list = new List<TimelineRow>(96);
+        try
+        {
+            // b65 (DM: everything below Worried never fired). Measured in the game files:
+            //  - set 2 (facial/pose2) is the SAME clips aimed at sequencer slot 6 (set 1: slot 2); on a player face slot 6
+            //    shows nothing, so set 2 is left out until we know what that lane is for;
+            //  - a face clip plays only where the face ships it: f{face}/nonresident/{name}.pap (about 140 faces for the
+            //    usual ones), or inside the always-loaded f{face}/resident/face.pap (base, bow, clench, ouch_st...). The
+            //    *_eyecxl variants and galpeace exist on 1-3 faces (NPC faces), sleep_demi on none: left out.
+            var resident = new HashSet<string>(StringComparer.Ordinal);
+            var face = data.GetFile("chara/human/c0101/animation/f0002/resident/face.pap")?.Data;
+            if (face is { Length: > 26 })
+                for (var i = 0; i < BitConverter.ToUInt16(face, 8); i++)
+                {
+                    var nm = Encoding.ASCII.GetString(face, 26 + i * 40, 32).TrimEnd('\0');
+                    if (nm.StartsWith("cfxf_", StringComparison.Ordinal)) resident.Add(nm[5..]);
+                }
+            bool Playable(string tail)
+            {
+                if (resident.Contains(tail)) return true;
+                var hits = 0;
+                foreach (var b in new[] { 101, 201, 301, 401, 501, 601, 701, 801, 901, 1001, 1101, 1201, 1301, 1401, 1501, 1601, 1701, 1801 })
+                    for (var f = 1; f <= 6; f++)
+                        if (data.FileExists($"chara/human/c{b:D4}/animation/f{f:D4}/nonresident/{tail}.pap") && ++hits >= 5) return true;
+                return false;
+            }
+            var dropped = new List<string>();
+            foreach (var t in data.GetExcelSheet<Lumina.Excel.Sheets.ActionTimeline>())
+            {
+                var key = t.Key.ExtractText();
+                // b64: plus the three face clips outside the two sets (status/facial/sleep, sleep_demi, facial/cut/galpeace).
+                var set = key.StartsWith("facial/pose/", StringComparison.Ordinal) || key.StartsWith("facial/cut/", StringComparison.Ordinal)
+                          || key.StartsWith("status/facial/", StringComparison.Ordinal) ? 1
+                        : key.StartsWith("facial/pose2/", StringComparison.Ordinal) ? 2 : 0;
+                if (set == 0 || t.RowId > ushort.MaxValue) continue;
+                var tail = key[(key.LastIndexOf('/') + 1)..];
+                if (set == 2) continue;
+                if (!Playable(tail)) { dropped.Add(tail); continue; }
+                var (name, icon) = names.TryGetValue(tail, out var n) ? n
+                    : (tail switch { "base" => "Straight Face", "sleep" => "Asleep", "sleep_demi" => "Asleep (demihuman)", "galpeace" => "Gal Peace", _ => Prettify(tail) }, 0u);
+                list.Add(new TimelineRow(t.RowId, $"face{set}", "", key, name) { Icon = icon });
+            }
+            list = list.OrderBy(r => r.Cat).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            log.Information($"TimelineIndex: {list.Count} facial expressions ({names.Count} named by an expression emote; " +
+                            $"set 2 left out; not on player faces: {string.Join(", ", dropped)})");
+        }
+        catch (Exception e) { log.Error(e, "TimelineIndex: failed to load facial expressions"); }
+        return list;
     }
 
     /// <summary>

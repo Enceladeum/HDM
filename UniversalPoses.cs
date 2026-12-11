@@ -75,6 +75,7 @@ public sealed class UniversalPoses : IDisposable
         // Penumbra (re)loaded after us: its temporary mods start empty, so register again.
         _penumbraReady = Initialized.Subscriber(pi, () => _framework.RunOnFrameworkThread(() => { _registered = false; Apply(); }));
         foreach (var b in Bodies) _donorOrder[b] = BuildOrder(b);
+        config.UniversalPoses = true;   // b72 (DM): a stock feature, always on; an old saved "off" no longer applies
         _poses.Universal = config.UniversalPoses;
         Task.Run(Build);
     }
@@ -88,12 +89,6 @@ public sealed class UniversalPoses : IDisposable
     /// <summary>Why it isn't active, for the Config line.</summary>
     public string Status { get; private set; } = "building the list";
 
-    public void SetEnabled(bool on)
-    {
-        _config.UniversalPoses = on;
-        Apply();
-        _poses.Universal = on;
-    }
 
     private void Build()
     {
@@ -157,6 +152,9 @@ public sealed class UniversalPoses : IDisposable
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         var donors = new Dictionary<(int, string), int>();
         int made = 0, failed = 0; long bytes = 0;
+        var made1 = new Dictionary<string, (string Path, string Hash, bool Fresh)>(StringComparer.Ordinal);   // shared data files
+        var keep = new List<string>();
+        int links = 0, copies = 0;
         try
         {
             Directory.CreateDirectory(_refitDir);
@@ -177,17 +175,39 @@ public sealed class UniversalPoses : IDisposable
             }
             catch { old.Clear(); }
             var manifest = new List<string> { $"{head}\t{game}" };
+            // b70 (the "shared binding" practice of cross-race animation mods): every adult body's skeleton
+            // lists male Midlander (c0101) as a parent (male Viera has no parents but the same skeleton), and the game
+            // plays a c0101-bound pap on any of them scaled to that body itself (vanilla does it for poses a body
+            // doesn't ship; the cross-race sitting and idle mods ship one c0101-bound file per donor). So: a donor that
+            // IS c0101 needs no file at all, the receiver's path points at c0101's own pap; any other donor is refitted
+            // ONCE onto c0101 and that one file serves every receiver that picks it. Was one file per receiver (394 MB).
+            const int Anchor = 101;
+            // b71 (DM: stand memo lookup played nothing in b70 on male Midlander; the same bytes played in b69 from
+            // refit/c0101/...). b70 pointed every receiver at refit/shared/cDONOR/...: one file for many paths, under a
+            // path naming the donor, not the c0101 skeleton it is bound to. Not knowing which of the two broke it, b71
+            // fixes both: each receiver gets its own path under c0101 (below), as a HARD LINK to the shared data (the
+            // bytes stored once on disk; a copy if the volume refuses links).
+            var bad = new HashSet<string>(StringComparer.Ordinal);
             Total = refits.Count;
             foreach (var (b, key, have) in refits)
             {
                 if (_disposed) return;
                 Done++;
-                if (!rigs.ContainsKey(b)) continue;
+                if (!rigs.ContainsKey(b) || !rigs.ContainsKey(Anchor)) continue;
                 var donor = PapRetarget.ChooseDonor(b, have.Where(rigs.ContainsKey), x => rigs[x].HipHeight);
                 if (donor == 0) continue;
-                var rel = $"c{b:D4}/{key}.pap";
+                if (donor == Anchor)
+                {
+                    files[PapPath(b, key)] = PapPath(Anchor, key);   // a game path: the game scales c0101's own file
+                    donors[(b, key)] = donor;
+                    continue;
+                }
+                var rel = $"shared/c{donor:D4}/{key}.pap";
+                if (bad.Contains(rel)) continue;
                 var path = Path.Combine(_refitDir, rel.Replace('/', Path.DirectorySeparatorChar));
                 try
+                {
+                if (!made1.ContainsKey(rel))
                 {
                     string hash;
                     var exists = File.Exists(path);
@@ -196,32 +216,58 @@ public sealed class UniversalPoses : IDisposable
                     else
                     {
                         var src = _data.GetFile(PapPath(donor, key))?.Data;
-                        if (src == null) continue;
-                        hash = $"{donor}:{Hash(src)}{sklHash[donor]}{sklHash[b]}";
+                        if (src == null) { bad.Add(rel); continue; }
+                        hash = $"{donor}:{Hash(src)}{sklHash[donor]}{sklHash[Anchor]}";
                         if (!exists || !old.TryGetValue(rel, out var prev) || prev != hash)
                         {
                             if (!Generating) StartProgress();
-                            var r = PapRetarget.Retarget(src, rigs[donor], rigs[b], b);
+                            var r = PapRetarget.Retarget(src, rigs[donor], rigs[Anchor], Anchor);
                             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                             var tmp = path + ".tmp";
                             File.WriteAllBytes(tmp, r.Pap);
                             File.Move(tmp, path, true);
                             made++;
+                            made1[rel] = (path, hash, true);
                         }
                     }
                     manifest.Add($"{rel}\t{hash}");
                     bytes += new FileInfo(path).Length;
-                    files[PapPath(b, key)] = path;
+                    keep.Add(path);
+                    if (!made1.ContainsKey(rel)) made1[rel] = (path, hash, false);
+                }
+                    // This receiver's own path to the shared data.
+                    var (spath, shash, fresh) = made1[rel];
+                    // b72: the path names the RECEIVER's race (refit/cBBBB/<key>.pap, exactly b69's layout). Every case seen fits
+                    // "the race code in the file's path must be the body playing it" (the binding may be c0101): b70 put c0101's
+                    // file under shared/c0201 and b71 put Roegadyn's under c0101/r0901, and neither played; b69, b71 on c0101,
+                    // and redirects to another race's game file (b33) did.
+                    var lrel = $"c{b:D4}/{key}.pap";
+                    var lpath = Path.Combine(_refitDir, lrel.Replace('/', Path.DirectorySeparatorChar));
+                    var lhash = $"{shash}>{rel}";
+                    if (fresh || !File.Exists(lpath) || !old.TryGetValue(lrel, out var lold) || lold != lhash)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(lpath)!);
+                        if (File.Exists(lpath)) File.Delete(lpath);
+                        bool linked;
+                        try { linked = CreateHardLink(lpath, spath, nint.Zero); }   // Wine (Linux/Mac) maps this to link(2)
+                        catch { linked = false; }                                    // no link support at all: copy
+                        if (linked) links++;
+                        else { File.Copy(spath, lpath, true); copies++; bytes += new FileInfo(lpath).Length; }
+                    }
+                    manifest.Add($"{lrel}\t{lhash}");
+                    keep.Add(lpath);
+                    files[PapPath(b, key)] = lpath;
                     donors[(b, key)] = donor;
                 }
                 catch (Exception e)
                 {
-                    if (failed++ < 5) _log.Warning($"UniversalPoses: refit of {key} c{donor:D4} -> c{b:D4} failed: {e.Message}");
+                    bad.Add(rel);
+                    if (failed++ < 5) _log.Warning($"UniversalPoses: refit of {key} c{donor:D4} -> c{Anchor:D4} failed: {e.Message}");
                 }
             }
             File.WriteAllLines(manifestFile, manifest);
             // Files from an older game or an old pose list: gone.
-            var keepPaths = new HashSet<string>(files.Values, StringComparer.OrdinalIgnoreCase);
+            var keepPaths = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
             foreach (var f in Directory.EnumerateFiles(_refitDir, "*.pap*", SearchOption.AllDirectories))
                 if (!keepPaths.Contains(f)) { try { File.Delete(f); } catch { /* in use: next load */ } }
         }
@@ -244,9 +290,10 @@ public sealed class UniversalPoses : IDisposable
                 _swaps ??= swaps;
                 foreach (var kv in files) _swaps[kv.Key] = kv.Value;
                 foreach (var kv in donors) { _donorOf[kv.Key] = kv.Value; _refitted.Add(kv.Key); }
-                RefitCache = (files.Count, bytes);
-                _log.Information($"UniversalPoses: {files.Count} cross-build poses refitted ({made} generated now, {failed} failed, " +
-                                 $"{bytes / 1048576.0:0} MB cache) in {sw.ElapsedMilliseconds} ms.");
+                var unique = made1.Count;
+                RefitCache = (unique, bytes);
+                _log.Information($"UniversalPoses: {files.Count} cross-build poses refitted, {unique} shared files ({made} generated now, " +
+                                 $"{failed} failed, {bytes / 1048576.0:0.#} MB cache; {links} links and {copies} copies made now) in {sw.ElapsedMilliseconds} ms.");
                 if (_registered) { try { _remove.Invoke(Tag, Priority); } catch { /* re-added below */ } _registered = false; }
                 Apply();
                 _poses.Universal = _config.UniversalPoses;
@@ -255,6 +302,9 @@ public sealed class UniversalPoses : IDisposable
             });
         }
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, nint lpSecurityAttributes);
 
     private static string Hash(byte[] d) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(d), 0, 8);
 

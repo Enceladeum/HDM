@@ -25,7 +25,7 @@ namespace HDM;
 public static class PapRetarget
 {
     /// <summary>Bump when the output for the same inputs changes (it is part of the cache key).</summary>
-    public const int Version = 1;
+    public const int Version = 2;   // 2 (b69): attachment points at scale 1; n_hhiji scale held at 1 on bodies that never scale it
 
     private static readonly string[] Physique =
         ["j_mune", "j_sippo", "n_sippo", "j_mimi", "n_ear", "j_ear", "j_kami", "n_kami", "j_f_", "n_buki_tate", "j_ago"];
@@ -33,6 +33,19 @@ public static class PapRetarget
         ["j_kosi", "j_asi_b_l", "j_asi_b_r", "j_asi_c_l", "j_asi_c_r", "j_asi_d_l", "j_asi_d_r", "j_asi_e_l", "j_asi_e_r",
          "j_ude_b_l", "j_ude_b_r", "j_te_l", "j_te_r"];
     private const double MaxFloorShift = 0.25;
+
+    // b69, from cross-race animation-mod practice (verified in game, 2026-12-09):
+    //  - Attachment points (where a held prop, a sheathed weapon or an armour piece hangs) have rest offsets that are tiny
+    //    on some axes, so the per-axis ratio hits its clamp and moves them far from the hand or hip (a sheath point 25 cm
+    //    off where the donor moves it 7.9). Map them at scale 1: receiver rest + the donor's own movement.
+    //  - The elbow helper n_hhiji: most bodies' own clips scale it (~1.5 to 1.75), but c0901, c1101, c1201 and c1501 never
+    //    do, and gear weighted to it balloons on those bodies when a refit carries the donor's ~1.7. Held at 1 there.
+    private static readonly string[] Attachments =
+        ["j_buki_", "j_buki2_", "n_buki_l", "n_buki_r", "n_hijisoubi", "n_hizasoubi", "n_kataarmor", "n_throw"];
+    private static readonly string[] HeldScaleBones = ["n_hhiji_l", "n_hhiji_r"];
+    private static readonly int[] NoHelperScaleBodies = [901, 1101, 1201, 1501];
+    private static HashSet<string>? HeldScale(int receiverBody)
+        => Array.IndexOf(NoHelperScaleBodies, receiverBody) >= 0 ? new HashSet<string>(HeldScaleBones, StringComparer.Ordinal) : null;
 
     /// <summary>A human skeleton (.sklb): bone names, parents and reference pose (hkQsTransform: t xyz_, r xyzw, s xyz_).</summary>
     public sealed class Rig
@@ -83,6 +96,7 @@ public static class PapRetarget
         if (anims.Count == 0 || anims.Count != binds.Count) throw new InvalidDataException("animations/bindings");
 
         var map = TranslationMap(donor, receiver);
+        var held = HeldScale(receiverBody);
         var donorClips = new List<Clip>();
         double shift = 0;
         int kept = 0, dropped = 0;
@@ -107,7 +121,7 @@ public static class PapRetarget
                 catch (NotSupportedException) { /* a quaternion encoding we can't sample: no fit, the hip ratio alone */ }
                 map["n_hara"] = (hip.Scale, [0, shift, 0]);
             }
-            var (k, d) = Rebind(a, b, clip, receiver, map, receiverBody);
+            var (k, d) = Rebind(a, b, clip, receiver, map, receiverBody, held);
             kept += k; dropped += d;
         }
 
@@ -129,7 +143,7 @@ public static class PapRetarget
                 foreach (var f in new[] { 0.0, last * 0.413, last })
                 {
                     var got = Pose(c, f, receiver, null);
-                    var want = Pose(donorClips[ai], f, receiver, map);
+                    var want = Pose(donorClips[ai], f, receiver, map, held);
                     for (var i = 0; i < got.Length; i++)
                         for (var j = 0; j < 11; j++)
                             if (Math.Abs(got[i][j] - want[i][j]) > 1.3e-6)
@@ -200,7 +214,8 @@ public static class PapRetarget
             var offset = new double[3];
             for (var j = 0; j < 3; j++)
             {
-                if (Math.Abs(a[j]) > 0.01 && a[j] * b[j] > 0) scale[j] = Math.Clamp(b[j] / a[j], 0.25, 4.0);
+                if (Math.Abs(a[j]) > 0.01 && a[j] * b[j] > 0 && !Attachments.Any(x => name.StartsWith(x, StringComparison.Ordinal)))
+                    scale[j] = Math.Clamp(b[j] / a[j], 0.25, 4.0);
                 offset[j] = b[j] - a[j] * scale[j];
             }
             map[name] = (scale, offset);
@@ -459,7 +474,8 @@ public static class PapRetarget
 
     /// <summary>Local pose of <paramref name="rig"/> at <paramref name="frame"/>, the clip's tracks (mapped when given)
     /// over the rig's reference pose.</summary>
-    private static double[][] Pose(Clip clip, double frame, Rig rig, Dictionary<string, (double[] Scale, double[] Offset)>? map)
+    private static double[][] Pose(Clip clip, double frame, Rig rig, Dictionary<string, (double[] Scale, double[] Offset)>? map,
+        HashSet<string>? held = null)
     {
         var width = (int)(long)clip.Anim["maxFramesPerBlock"]! - 1;
         var block = Math.Min((int)(frame / width), clip.Blocks.Count - 1);
@@ -479,7 +495,7 @@ public static class PapRetarget
             for (var j = 0; j < 3; j++) if (p[j] is { } x) pose[i][j] = x;
             if (SampleRot(tracks[t].Rot, local) is { } q) for (var j = 0; j < 4; j++) pose[i][4 + j] = q[j];
             var sc = SampleVec(tracks[t].Scl, local);
-            for (var j = 0; j < 3; j++) if (sc[j] is { } x) pose[i][8 + j] = x;
+            for (var j = 0; j < 3; j++) if (sc[j] is { } x) pose[i][8 + j] = held != null && held.Contains(bone) ? 1.0 : x;
         }
         return pose;
     }
@@ -550,10 +566,22 @@ public static class PapRetarget
         }
     }
 
+    /// <summary>b69: a scale track's static value, or both ends of its quantised range, set to 1: constant 1.</summary>
+    private static void PatchScaleToOne(byte[] buf, Track t)
+    {
+        for (var axis = 0; axis < 3; axis++)
+        {
+            var at = t.Scl.FloatAt[axis];
+            if (at < 0) continue;
+            var count = t.Scl.Spl[axis] ? 2 : 1;
+            for (var k = 0; k < count; k++, at += 4) BitConverter.GetBytes(1f).CopyTo(buf, at);
+        }
+    }
+
     /// <summary>Keep the mapped tracks (patched), drop the rest, re-lay the blocks and point the binding at the
     /// receiver. Byte for byte what the sitting mod's builder writes.</summary>
     private static (int Kept, int Dropped) Rebind(HkTag.Obj a, HkTag.Obj b, Clip clip, Rig receiver,
-        Dictionary<string, (double[] Scale, double[] Offset)> map, int receiverBody)
+        Dictionary<string, (double[] Scale, double[] Offset)> map, int receiverBody, HashSet<string>? held)
     {
         if (a["transformOffsets"] is long[] { Length: > 0 } || a["floatOffsets"] is long[] { Length: > 0 })
             throw new InvalidDataException("track offsets");
@@ -572,6 +600,7 @@ public static class PapRetarget
             {
                 var (s, off) = map[name];
                 PatchTranslation(old, tracks[i], s, off);
+                if (held != null && held.Contains(name)) PatchScaleToOne(old, tracks[i]);
                 output.AddRange(old.AsSpan(bse + i * 4, 4).ToArray());
             }
             foreach (var (i, _) in keep)

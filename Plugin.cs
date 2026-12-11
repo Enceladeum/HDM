@@ -69,6 +69,9 @@ public sealed class Plugin : IDalamudPlugin
 #endif
 
     private readonly UniversalPoses _universal;
+#if HDM_LIVEPOSE
+    private readonly LivePoseBridge _livePose;   // b66 probe: HDM poses on the appearance-sync bus via LivePose
+#endif
     private readonly WindowSystem _windows = new("HDM");
     private readonly MainWindow _main;
 #if HDM_PREVIEW
@@ -244,6 +247,9 @@ public sealed class Plugin : IDalamudPlugin
         _guise.ClearDisguiseOnMapChange = config.ClearDisguisesOnMapChange; // seed the opt-in map-hop own-body strip (default off — keep disguise across zones)
         // b33: every event pose on every adult body, via Penumbra temporary-mod swaps. See UniversalPoses.
         _universal    = new UniversalPoses(PluginInterface, Framework, DataManager, Log, config, poses, Notifications);
+#if HDM_LIVEPOSE
+        _livePose     = new LivePoseBridge(PluginInterface, Objects, Framework, Log, _anim, config);
+#endif
         poses.Porter  = _universal;
         _anim.ClipSecondsOf = poses.ClipSeconds;   // b34: lets the IPC receiver hold a peer's ending
         _anim.HasEffectOf   = poses.HasEffect;     // b42: poses whose animation spawns an effect...
@@ -251,6 +257,9 @@ public sealed class Plugin : IDalamudPlugin
         _main         = new MainWindow(index, timeline, poses, content, territory, manual, stems, instanced, lore, level, webloc, companion, enpcLoc, _harvest, _guise, _humanGuise, _anim, _spawn, _possession, _ipc, moniker, config, PluginInterface, Objects, Targets, ClientState, Textures, Log, accent);
 
         _windows.AddWindow(_main);
+#if HDM_LIVEPOSE
+        _main.LivePoseStatus = () => _livePose.AutoStatus;
+#endif
         var outfits   = new HOutfitsIpc(PluginInterface);
         _main.Outfits = outfits;   // b44: Stage "Dress…" -> HOutfits dressing target
         _main.Penumbra = penumbra;
@@ -294,6 +303,9 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+#if HDM_LIVEPOSE
+        _livePose.Dispose();
+#endif
         CommandManager.RemoveHandler(Command);
 #if !HDM_TESTING
         CommandManager.RemoveHandler(CommandAlias);
@@ -361,6 +373,12 @@ public sealed class Plugin : IDalamudPlugin
             "spawn"                      => _main.CommandSpawn(rest),
             "despawn" or "despawnall"    => _main.CommandDespawnAll(),
             "bar"                        => _main.CommandBar(),   // b55: the tear-off puppet bar
+#if HDM_LIVEPOSE
+            "lp" or "livepose"           => _livePose.Command(rest),   // b66 probe
+#endif
+#if HDM_TESTING
+            "proprot"                    => PropRot(rest),               // b75 tuning: turn the prop in your hand
+#endif
             "diag" or "dump"             => _main.CommandDiag(),
             // Dev-only: exercise the HMS IPC receiver path (apply/revert/play/spawn/snapshot) on a local
             // actor without HMS loaded — see MainWindow.CommandIpc. Not advertised in HelpText.
@@ -379,6 +397,26 @@ public sealed class Plugin : IDalamudPlugin
     private void PumpSpawns(IFramework _) => _main.PumpSpawnQueue();   // b54
 
     private string OpenAndSilence() { _main.IsOpen = true; return ""; }
+
+#if HDM_TESTING
+    // b75/b76 tuning: /hdmt proprot [main|off] <x> <y> <z> [<sx> <sy> <sz>]  (degrees on the prop's own rest; shift in metres)
+    // | /hdmt proprot [main|off] reset
+    private string PropRot(string args)
+    {
+        if (Objects.LocalPlayer is not { } me) return "no player";
+        var parts = new System.Collections.Generic.List<string>(args.Split(" ", StringSplitOptions.RemoveEmptyEntries));
+        var off = false;
+        if (parts.Count > 0 && parts[0] is "main" or "off") { off = parts[0] == "off"; parts.RemoveAt(0); }
+        if (parts.Count == 0 || parts[0] == "reset") return _guise.RotateProp(me, off, null);
+        var v = new float[6];
+        var okNums = parts.Count is 3 or 6;
+        for (var i = 0; okNums && i < parts.Count; i++)
+            okNums = float.TryParse(parts[i], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v[i]);
+        if (!okNums)
+            return "proprot [main|off] <x> <y> <z> [<sx> <sy> <sz>] (degrees, then metres) | proprot [main|off] reset";
+        return _guise.RotateProp(me, off, new System.Numerics.Vector3(v[0], v[1], v[2]), new System.Numerics.Vector3(v[3], v[4], v[5]));
+    }
+#endif
 #if HDM_PREVIEW
     private string TogglePreview() { _previewWindow.Toggle(); return ""; }
 #endif
