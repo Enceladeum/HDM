@@ -654,6 +654,10 @@ public sealed class HdmIpc : IDisposable
     {
         if (prev is not null && prev.Hand == atom.Hand && prev.HandModel == atom.HandModel && prev.HandOff == atom.HandOff) return;
         if (prev is null && atom.Hand == 0) return;
+#if HDM_TESTING
+        static string M(ulong v) => v == 0 ? "-" : $"{v & 0xFFFF}/{(v >> 16) & 0xFFFF}/{(v >> 32) & 0xFFFF}";
+        _log.Information($"HDM IPC: obj#{chara.ObjectIndex} hand {prev?.Hand}->{atom.Hand} main {M(atom.HandModel)} off {M(atom.HandOff)} (epoch {atom.Epoch})");
+#endif
         switch (atom.Hand)
         {
             case 1: _guise.SetPoseHand(chara); break;

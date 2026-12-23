@@ -374,6 +374,9 @@ public sealed partial class MainWindow
 
     // ---- 3. placement & playback ----------------------------------------------------------------------------
 
+    // b85 (DM: "a bit jumbled"): one aligned grid. Every number is a row of label, slider, typed box and reset, in two
+    // groups: PLACEMENT (where the body is drawn) and PLAYBACK (how it moves). Buttons keep fixed labels and light up
+    // when on (static over dynamic). Typed boxes accept values past the slider's range (a flyer's 15-yalm drop).
     private void DrawSubjectControls(ICharacter? self, ICharacter? target)
     {
         ImGui.SetNextItemOpen(_stagePlacementOpen, ImGuiCond.Once);
@@ -384,111 +387,199 @@ public sealed partial class MainWindow
         var isSelf = !_stageAll && !_animApplyToPuppet;
         var idx = (ushort)target.ObjectIndex;
         var possessingThis = _possession.IsPossessing && _possession.PossessedIndex == idx;
-        const float w = 200f;
+        var acc = _accent.Primary;
 
-        // Position + facing (one puppet)
+        if (!BeginStageGrid("##st_place")) return;
+        StageGroupLabel("Placement");
+
+        // Puppet transform: real position + facing (it moves the puppet, not just its drawing).
         if (!isSelf && !_stageAll && _spawn.TryGetTransform(idx, out var pos, out var rot))
         {
             using (new Disabled(possessingThis))
             {
+                StageLabel("Position", "Where the puppet stands (X / height / Z). Drag, or Ctrl+click a box to type.");
+                ImGui.TableNextColumn();
                 var p = pos;
-                ImGui.SetNextItemWidth(w + 60f);
-                if (ImGui.DragFloat3("##st_pos", ref p, 0.05f)) { _spawn.SetPosition(idx, p); ReportPuppetMove(idx, p, rot); }
-                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Slide it (X / height / Z). Ctrl+click to type exact coordinates.");
-                ImGui.SameLine();
-                if (ImGui.SmallButton("Bring to me")) { _spawn.MoveToLocalPlayer(idx); if (_spawn.TryGetTransform(idx, out var bp, out var br)) ReportPuppetMove(idx, bp, br); }
-                var yaw = rot;
-                ImGui.SetNextItemWidth(w + 60f);
-                if (ImGui.SliderFloat("##st_yaw", ref yaw, -MathF.PI, MathF.PI, "facing %.2f")) { _spawn.SetRotation(idx, yaw); ReportPuppetMove(idx, p, yaw); }
-                ImGui.SameLine();
-                if (ImGui.SmallButton("Face me")) { _spawn.FaceLocalPlayer(idx); if (_spawn.TryGetTransform(idx, out var fp, out var fr)) ReportPuppetMove(idx, fp, fr); }
+                ImGui.SetNextItemWidth(-1f);
+                if (ImGui.DragFloat3("##st_pos", ref p, 0.05f, 0f, 0f, "%.2f")) { _spawn.SetPosition(idx, p); ReportPuppetMove(idx, p, rot); }
+                ImGui.TableNextColumn();
+                if (ImGui.Button("Bring to me##st_pos", new Vector2(-1f, 0f)))
+                { _spawn.MoveToLocalPlayer(idx); if (_spawn.TryGetTransform(idx, out var bp, out var br)) ReportPuppetMove(idx, bp, br); }
+                ImGui.TableNextColumn();
+
+                // Facing: slider (Ctrl+click types degrees), Face me in the box column.
+                StageLabel("Facing", "Which way it faces, in degrees.");
+                ImGui.TableNextColumn();
+                var deg = rot * 180f / MathF.PI;
+                ImGui.SetNextItemWidth(-1f);
+                if (ImGui.SliderFloat("##st_yaw", ref deg, -180f, 180f, "%.0f°"))
+                { var yaw = deg * MathF.PI / 180f; _spawn.SetRotation(idx, yaw); ReportPuppetMove(idx, pos, yaw); }
+                if (ImGui.IsItemHovered()) ImGui.SetTooltip("Which way it faces. Ctrl+click to type degrees.");
+                ImGui.TableNextColumn();
+                if (ImGui.Button("Face me##st_yaw", new Vector2(-1f, 0f)))
+                { _spawn.FaceLocalPlayer(idx); if (_spawn.TryGetTransform(idx, out var fp, out var fr)) ReportPuppetMove(idx, fp, fr); }
+                ImGui.TableNextColumn();
             }
-            if (possessingThis) ImGui.TextDisabled("Driving: WASD moves and steers it. Release to place it by hand.");
+            if (possessingThis) { ImGui.TableNextRow(); ImGui.TableSetColumnIndex(1); ImGui.TextDisabled("Driving: WASD moves and steers it. Release to place it by hand."); }
         }
+
+        // Draw nudges: move where the body is DRAWN, the character itself stays put (works on you too).
+        var voff = _guise.GetVerticalOffset(idx);
+        if (StageNumber("Height", "##st_elev", ref voff, -2f, 2f, "%+.2f", "Raise or lower where the body is drawn, in yalms.\n" +
+                        "Type a bigger number for flyers (up to ±20). Peers see it too.", out var hCommit))
+            ForSubject(target, a => ApplyElevationTo(a, voff, commit: false));
+        if (hCommit) ForSubject(target, a => ApplyElevationTo(a, voff, commit: true));
+        if (StageReset("##st_elev_0", voff != 0f)) ForSubject(target, a => ApplyElevationTo(a, 0f, commit: true));
+
+        var (fwd, side) = _guise.GetHorizontalOffset(idx);
+        if (StageNumber("Forward", "##st_fwd", ref fwd, -2f, 2f, "%+.2f", "Slide the drawn body forward (+) or back (-), in yalms,\n" +
+                        "along the way it faces: lean over a table whose edge sits further out than you can sit.\nYour screen only for now.", out _))
+            ForSubject(target, a => _guise.SetHorizontalOffset(a, fwd, side));
+        if (StageReset("##st_fwd_0", fwd != 0f)) ForSubject(target, a => _guise.SetHorizontalOffset(a, 0f, side));
+        if (StageNumber("Sideways", "##st_side", ref side, -2f, 2f, "%+.2f", "Slide the drawn body to its right (+) or left (-), in yalms.\nYour screen only for now.", out _))
+            ForSubject(target, a => _guise.SetHorizontalOffset(a, fwd, side));
+        if (StageReset("##st_side_0", side != 0f)) ForSubject(target, a => _guise.SetHorizontalOffset(a, fwd, 0f));
 
         // Scale (puppets; your own size lives in the Catalog)
         if (!isSelf)
         {
             var scl = _stageAll ? _puppetScaleAll : _puppetScale.TryGetValue(idx, out var scv) ? scv : _guise.GetScale(target);
-            ImGui.SetNextItemWidth(w);
-            if (ImGui.SliderFloat("##st_scale", ref scl, 0.1f, 10f, "scale x%.2f"))
+            if (StageNumber("Scale", "##st_scale", ref scl, 0.1f, 10f, "x%.2f", "Resize (0.1x to 10x). A monster's size settles on its next Look change.", out var sCommit))
             {
+                scl = Math.Clamp(scl, 0.1f, 10f);
                 if (_stageAll) { _puppetScaleAll = scl; BroadcastAnim(a => { _puppetScale[(ushort)a.ObjectIndex] = scl; ApplyScaleTo(a, scl, commit: false); }); }
                 else { _puppetScale[idx] = scl; ApplyScaleTo(target, scl, commit: false); }
             }
-            if (ImGui.IsItemDeactivatedAfterEdit()) ForSubject(target, a => ApplyScaleTo(a, scl, commit: true));
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Resize (0.1x to 10x). A monster's size settles on its next Look change.");
-            ImGui.SameLine();
-            if (ImGui.SmallButton("1x##st_scale")) ForSubject(target, a => { _puppetScale[(ushort)a.ObjectIndex] = 1f; ApplyScaleTo(a, 1f, commit: true); });
-            ImGui.SameLine();
+            if (sCommit) ForSubject(target, a => ApplyScaleTo(a, scl, commit: true));
+            if (StageReset("##st_scale_1", MathF.Abs(scl - 1f) > 0.001f))
+                ForSubject(target, a => { _puppetScale[(ushort)a.ObjectIndex] = 1f; ApplyScaleTo(a, 1f, commit: true); });
         }
 
-        // Elevation
-        var voff = _guise.GetVerticalOffset(idx);
-        ImGui.SetNextItemWidth(w);
-        if (ImGui.SliderFloat("##st_elev", ref voff, -20f, 20f, "elevation %+.2f")) ForSubject(target, a => ApplyElevationTo(a, voff, commit: false));
-        if (ImGui.IsItemDeactivatedAfterEdit()) ForSubject(target, a => ApplyElevationTo(a, voff, commit: true));
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Raise or lower where the model is drawn (the character itself doesn't move).");
-        ImGui.SameLine();
-        if (ImGui.SmallButton("0##st_elev")) ForSubject(target, a => ApplyElevationTo(a, 0f, commit: true));
-
-        // Speed + freeze
-        var frozen = _anim.IsFrozen(idx);
-        if (ImGui.Checkbox("Freeze", ref frozen))
-            ForSubject(target, a => { _puppetSpeed[(ushort)a.ObjectIndex] = frozen ? 0f : 1f; ApplyFreeze(a, frozen); });
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Hold on a still frame. Untick to resume.");
-        ImGui.SameLine();
+        StageGroupLabel("Playback");
         var spd = _puppetSpeed.TryGetValue(idx, out var sv) ? sv : 1f;
-        ImGui.SetNextItemWidth(w - 60f);
-        if (ImGui.SliderFloat("##st_speed", ref spd, 0f, 3f, "speed %.2f"))
+        if (StageNumber("Speed", "##st_speed", ref spd, 0f, 3f, "x%.2f", "Animation speed: 0 stops, 1 is normal, up to 3.", out _))
+        {
+            spd = Math.Clamp(spd, 0f, 3f);
             ForSubject(target, a => { _puppetSpeed[(ushort)a.ObjectIndex] = spd; _anim.SetSpeed(a, spd); });
-        ImGui.SameLine();
-        if (ImGui.SmallButton("1x##st_speed")) ForSubject(target, a => { _puppetSpeed[(ushort)a.ObjectIndex] = 1f; _anim.SetSpeed(a, 1f); });
+        }
+        if (StageReset("##st_speed_1", MathF.Abs(spd - 1f) > 0.001f))
+            ForSubject(target, a => { _puppetSpeed[(ushort)a.ObjectIndex] = 1f; _anim.SetSpeed(a, 1f); });
 
-        // Stances + weapon
+        // Actions: fixed labels, lit while on.
+        StageLabel("Actions", "");
+        ImGui.TableNextColumn();
+        var frozen = _anim.IsFrozen(idx);
+        if (HmUi.AccentButton("Freeze", "st_freeze", frozen, acc))
+            ForSubject(target, a => { _puppetSpeed[(ushort)a.ObjectIndex] = frozen ? 1f : 0f; ApplyFreeze(a, !frozen); });
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Hold on a still frame. Click again to resume.");
+        ImGui.SameLine();
         var drawn = _anim.IsHoldingLoop(target, LocomotionData.BtlIdle);
-        if (ImGui.SmallButton(drawn ? "Sheathe weapon" : "Draw weapon"))
+        if (HmUi.AccentButton("Draw weapon", "st_weapon", drawn, acc))
             ForSubject(target, a =>
             {
                 if (drawn) StopAnim(a);
                 else { _anim.Loop(a, LocomotionData.BtlIdle); ReportHeldLoop(a, LocomotionData.BtlIdle); }
             });
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("Battle stance with the weapon out. Click again to sheathe.");
         ImGui.SameLine();
         ushort dieIntro = (ushort)_timeline.ResolveCommonId("battle/dead");
         ushort dieHold = (ushort)_timeline.ResolveCommonId("battle/dead_pose");
         using (new Disabled(dieIntro == 0 || dieHold == 0))
-            if (ImGui.SmallButton("Die")) ForSubject(target, a => { _anim.PlaySequence(a, dieIntro, dieHold); ReportHeldLoop(a, dieHold, dieIntro); });
+            if (ImGui.Button("Die##st_die")) ForSubject(target, a => { _anim.PlaySequence(a, dieIntro, dieHold); ReportHeldLoop(a, dieHold, dieIntro); });
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("The death fall, then lie still. Reset (or walking, on yourself) gets up.");
         ImGui.SameLine();
-        if (ImGui.SmallButton("Cycle pose")) ForSubject(target, a => _anim.CyclePose(a));
+        if (ImGui.Button("Cycle pose##st_cycle")) ForSubject(target, a => _anim.CyclePose(a));
         if (ImGui.IsItemHovered()) ImGui.SetTooltip("Step through the standing idle variants and hold one.");
         if (!isSelf)
         {
             ImGui.SameLine();
             var shown = _guise.GetWeaponDrawn(idx);
-            if (ImGui.Checkbox("Show weapon", ref shown))
+            if (HmUi.AccentButton("Show weapon", "st_showwpn", shown, acc))
                 ForSubject(target, a =>
                 {
-                    if (_humanGuise.IsGuised(a.ObjectIndex)) _humanGuise.SetWeaponShown(a.ObjectIndex, shown);
-                    else _guise.SetWeaponDrawn(a.ObjectIndex, shown);
+                    if (_humanGuise.IsGuised(a.ObjectIndex)) _humanGuise.SetWeaponShown(a.ObjectIndex, !shown);
+                    else _guise.SetWeaponDrawn(a.ObjectIndex, !shown);
                 });
         }
+        ImGui.TableNextColumn(); ImGui.TableNextColumn();
 
         // Raw timeline id (power users)
         var tid = _puppetTid.TryGetValue(idx, out var t) ? t : _timelineId;
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextDisabled("Timeline id");
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(70);
+        StageLabel("Timeline id", "Play any animation by its ActionTimeline row id.");
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(90f);
         if (ImGui.InputInt("##st_tid", ref tid, 0)) { _puppetTid[idx] = tid; _timelineId = tid; }
         ImGui.SameLine();
         using (new Disabled(tid is <= 0 or > ushort.MaxValue))
         {
-            if (ImGui.SmallButton("Play##st_tid")) ForSubject(target, a => { _anim.PlayOnce(a, (ushort)tid); ReportOneShot(a, (ushort)tid); });
+            if (ImGui.Button("Play once##st_tid")) ForSubject(target, a => { _anim.PlayOnce(a, (ushort)tid); ReportOneShot(a, (ushort)tid); });
             ImGui.SameLine();
-            if (ImGui.SmallButton("Loop##st_tid")) ForSubject(target, a => { _anim.Loop(a, (ushort)tid); ReportHeldLoop(a, (ushort)tid); });
+            if (ImGui.Button("Loop##st_tid")) ForSubject(target, a => { _anim.Loop(a, (ushort)tid); ReportHeldLoop(a, (ushort)tid); });
         }
+        ImGui.TableNextColumn(); ImGui.TableNextColumn();
+        ImGui.EndTable();
         ImGui.Spacing();
+    }
+
+    // ---- b85: the placement grid's building blocks -------------------------------------------------------------
+    // Four columns: label | slider (stretches) | typed box | reset.
+
+    private static bool BeginStageGrid(string id)
+    {
+        if (!ImGui.BeginTable(id, 4, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX)) return false;
+        ImGui.TableSetupColumn("label", ImGuiTableColumnFlags.WidthFixed, 82f);
+        ImGui.TableSetupColumn("slider", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("box", ImGuiTableColumnFlags.WidthFixed, 84f);
+        ImGui.TableSetupColumn("reset", ImGuiTableColumnFlags.WidthFixed, 26f);
+        return true;
+    }
+
+    private static void StageGroupLabel(string text)
+    {
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(0);
+        ImGui.Spacing();
+        ImGui.TextDisabled(text.ToUpperInvariant());
+    }
+
+    /// <summary>Start a row: the label in column 0 (with its tooltip), leaving the cursor there.</summary>
+    private static void StageLabel(string label, string tip)
+    {
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(0);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        if (tip.Length > 0 && ImGui.IsItemHovered()) ImGui.SetTooltip(tip);
+    }
+
+    /// <summary>A number row: slider (min..max) and a typed box over the same value. True on any change;
+    /// <paramref name="commit"/> once the edit is finished (slider released, or Enter / focus leaves the box).
+    /// Leaves the cursor in the reset column.</summary>
+    private static bool StageNumber(string label, string id, ref float v, float min, float max, string fmt, string tip, out bool commit)
+    {
+        StageLabel(label, tip);
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(-1f);
+        var changed = ImGui.SliderFloat(id, ref v, min, max, fmt);
+        commit = ImGui.IsItemDeactivatedAfterEdit();
+        if (ImGui.IsItemHovered() && tip.Length > 0) ImGui.SetTooltip(tip + "\nCtrl+click the slider or use the box to type a value.");
+        ImGui.TableNextColumn();
+        ImGui.SetNextItemWidth(-1f);
+        if (ImGui.InputFloat(id + "_box", ref v, 0f, 0f, "%.2f")) changed = true;
+        commit |= ImGui.IsItemDeactivatedAfterEdit();
+        ImGui.TableNextColumn();
+        return changed;
+    }
+
+    /// <summary>The ↺ button in a row's last column; dim when the value is already at its default.</summary>
+    private static bool StageReset(string id, bool active)
+    {
+        using var _ = new Disabled(!active);
+        ImGui.PushFont(Dalamud.Interface.UiBuilder.IconFont);
+        var hit = ImGui.Button(Dalamud.Interface.FontAwesomeExtensions.ToIconString(Dalamud.Interface.FontAwesomeIcon.Undo) + id, new Vector2(-1f, 0f));
+        ImGui.PopFont();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) ImGui.SetTooltip("Back to default");
+        return hit;
     }
 
     // ---- helpers kept from the old Spawn tab ------------------------------------------------------------------

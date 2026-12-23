@@ -56,7 +56,7 @@ public sealed partial class MainWindow : Window, IDisposable
     // The whole apparatus is gated behind HDM_TESTING (defined only on a Debug build — see HDM.csproj), so
     // the public Release build compiles the plain "HDM v<Version>" header with no b-tag. The
     // testing identity therefore auto-normalizes on promotion; there is nothing to strip by hand.
-    private const int InternalBuild = 78;
+    private const int InternalBuild = 86;
 #endif
 
     private readonly MobIndex _index;
@@ -508,6 +508,14 @@ public sealed partial class MainWindow : Window, IDisposable
                 DrawStageTab();
                 ImGui.EndTabItem();
             }
+#if HDM_LAB
+            // b82: the GPose research in one place (testing builds only).
+            if (ImGui.BeginTabItem("Lab"))
+            {
+                DrawLabTab();
+                ImGui.EndTabItem();
+            }
+#endif
             // Config LAST: theme accent (+ HM-Sync sync) and any future settings. Rightmost, out of the
             // disguise workflow's way.
             if (ImGui.BeginTabItem("Config"))
@@ -2630,8 +2638,11 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             rail.Add((name, name, glyph, false));
             if (name == "All poses")
-                foreach (var g in _poses.PosesFor(body))
+            {
+                rail.Add((GroupByRow, "Activity  Position", default, true));   // b84: the two grouping buttons
+                foreach (var g in PoseGroups(body))
                     if (g.Items.Count > 0) rail.Add((PoseSectionPrefix + g.Name, GroupDisplay(g.Name), GroupGlyph(g.Name), true));
+            }
         }
         // First visit lands on Favourites once something is bookmarked, else on the first real section.
         if (!rail.Any(r => r.Id == _animSection))
@@ -2646,6 +2657,7 @@ public sealed partial class MainWindow : Window, IDisposable
         ImGui.BeginChild("##animrail", new Vector2(railW, paneH), true, ImGuiWindowFlags.None);
         foreach (var (id, label, glyph, child) in rail)
         {
+            if (id == GroupByRow) { DrawGroupByButtons(childIndent); continue; }
             var start = ImGui.GetCursorPos();
             if (ImGui.Selectable($"##rail_{id}", _animSection == id, ImGuiSelectableFlags.None, new Vector2(0f, railRowH)))
                 _animSection = id;
@@ -2695,6 +2707,32 @@ public sealed partial class MainWindow : Window, IDisposable
         ("Job skills", FontAwesomeIcon.HandRock), ("All timelines", FontAwesomeIcon.Feather),
     ];
     private const string PoseSectionPrefix = "pose:";
+    private const string GroupByRow = "\0groupby";
+
+    /// <summary>b84: "Activity | Position" under All poses. Two fixed buttons (DM: static over dynamic), the current one
+    /// lit. Switching lands on All poses, since the old group may not exist in the other grouping.</summary>
+    private void DrawGroupByButtons(float indent)
+    {
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + indent);
+        foreach (var (mode, label, tip) in new[]
+                 {
+                     ("activity", "Activity", "Group poses by what they do: talking, reading, eating, crafting..."),
+                     ("position", "Position", "Group poses by where the body is: standing, on a chair, on the ground, lying..."),
+                 })
+        {
+            var on = _config.PoseGroupBy == mode;
+            if (on) ImGui.PushStyleColor(ImGuiCol.Button, ImGui.GetColorU32(ImGuiCol.ButtonActive));
+            if (ImGui.SmallButton(label) && !on)
+            {
+                _config.PoseGroupBy = mode;
+                _pi.SavePluginConfig(_config);
+                if (_animSection.StartsWith(PoseSectionPrefix, StringComparison.Ordinal)) _animSection = "All poses";
+            }
+            if (on) ImGui.PopStyleColor();
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip(tip);
+            if (mode == "activity") ImGui.SameLine(0f, 4f);
+        }
+    }
     private static string GroupDisplay(string group) => group == "Warp in & out" ? "Entrances" : group;
 
     private static readonly (string Name, FontAwesomeIcon Glyph)[] CreatureSections =
@@ -2720,22 +2758,33 @@ public sealed partial class MainWindow : Window, IDisposable
 
     private static FontAwesomeIcon GroupGlyph(string group) => group switch
     {
-        "Hurt & collapse" => FontAwesomeIcon.UserInjured, "Lying" => FontAwesomeIcon.Bed,
-        "Prayer & ceremony" or "Kneeling" => FontAwesomeIcon.Pray, "Sitting" or "On a chair" => FontAwesomeIcon.Chair,
-        "On the ground" => FontAwesomeIcon.Campground, "More" => FontAwesomeIcon.EllipsisH,
-        "Crouching" => FontAwesomeIcon.PersonFalling, "Sorrow" => FontAwesomeIcon.SadTear, "Fear" => FontAwesomeIcon.Ghost,
-        "Anger & provoking" => FontAwesomeIcon.Angry, "Joy" => FontAwesomeIcon.Laugh, "Performing" => FontAwesomeIcon.Music,
-        "Talking" => FontAwesomeIcon.Comments, "Thinking & worry" => FontAwesomeIcon.Brain,
-        "Reactions" => FontAwesomeIcon.HandPaper, "Eating & drinking" => FontAwesomeIcon.Utensils,
-        "Crafting & chores" => FontAwesomeIcon.Hammer, "Animals & mounts" => FontAwesomeIcon.Paw,
-        "Battle & weapons" => FontAwesomeIcon.ShieldAlt, "Walking" => FontAwesomeIcon.Walking,
-        "Standing & idle" => FontAwesomeIcon.StreetView, "Warp in & out" => FontAwesomeIcon.HatWizard,
+        // b84 sections
+        "Resting & idle" or "Standing" => FontAwesomeIcon.StreetView, "Talking" => FontAwesomeIcon.Comments,
+        "Listening" => FontAwesomeIcon.Headphones, "Calling & addressing" => FontAwesomeIcon.Bullhorn,
+        "Greetings & farewells" => FontAwesomeIcon.HandPaper, "Gestures & reactions" => FontAwesomeIcon.HandPointUp,
+        "Looking & searching" => FontAwesomeIcon.Search, "Thinking" => FontAwesomeIcon.Brain,
+        "Worry & unease" => FontAwesomeIcon.Frown, "Joy & cheer" => FontAwesomeIcon.Laugh,
+        "Sorrow" => FontAwesomeIcon.SadTear, "Fear" => FontAwesomeIcon.Ghost, "Anger & provoking" => FontAwesomeIcon.Angry,
+        "Hurt & collapse" => FontAwesomeIcon.UserInjured, "Prayer & ceremony" => FontAwesomeIcon.Pray,
+        "Reading & writing" => FontAwesomeIcon.BookOpen, "Eating & drinking" => FontAwesomeIcon.Utensils,
+        "Cooking" => FontAwesomeIcon.Fire, "Crafting & tools" => FontAwesomeIcon.Hammer,
+        "Farming & gathering" => FontAwesomeIcon.Seedling, "Cleaning & housework" => FontAwesomeIcon.Broom,
+        "Shops & service" => FontAwesomeIcon.Store, "Carrying & lifting" => FontAwesomeIcon.BoxOpen,
+        "Holding & showing items" => FontAwesomeIcon.Gift, "Music & dance" => FontAwesomeIcon.Music,
+        "Play & games" => FontAwesomeIcon.Dice, "Magic & casting" => FontAwesomeIcon.HatWizard,
+        "Combat & weapons" => FontAwesomeIcon.ShieldAlt, "Guarding & stances" => FontAwesomeIcon.UserShield,
+        "Animals & mounts" => FontAwesomeIcon.Paw, "Moving" => FontAwesomeIcon.Walking,
+        "Warp in & out" => FontAwesomeIcon.Magic, "More" => FontAwesomeIcon.EllipsisH,
+        // b84 positions
+        "On a chair" => FontAwesomeIcon.Chair, "On the ground" => FontAwesomeIcon.Campground,
+        "Kneeling" => FontAwesomeIcon.Pray, "Crouching" => FontAwesomeIcon.PersonFalling, "Lying" => FontAwesomeIcon.Bed,
+        "Hanging" => FontAwesomeIcon.Anchor,
         _ => FontAwesomeIcon.Feather,
     };
 
     /// <summary>What a library row shows: icon (game icon id, else a glyph), name, a dim suffix (e.g. the
     /// auto-prop), a right-aligned tag (holds / once / Lv 50), and the hover text.</summary>
-    private readonly record struct RowView(string Name, uint Icon, FontAwesomeIcon Glyph, string Tag, bool Accent, string Tip, string Sub = "", string FavKey = "");
+    private readonly record struct RowView(string Name, uint Icon, FontAwesomeIcon Glyph, string Tag, bool Accent, string Tip, string Sub = "", string FavKey = "", bool Header = false);
 
     // b25: animation bookmarks. Keys: emote:<EmoteRowId> · pose:<id> · skill:<id> · tl:<id> (common timeline) ·
     // mob:<skel>:<id> (a creature skill) · combo:<skel>:<intro>:<hold>.
@@ -2832,6 +2881,17 @@ public sealed partial class MainWindow : Window, IDisposable
             var item = rows[i];
             var r = view(item);
             var y = y0 + i * rowH;
+            if (r.Header)
+            {
+                // b84: a divider inside a group (the other grouping axis): dim label, then a rule to the right edge.
+                var ty = y + (rowH - lineH) / 2f;
+                ImGui.SetCursorPos(new Vector2(x0 + 4f, ty));
+                ImGui.TextDisabled(r.Name);
+                var a = ImGui.GetWindowPos() + new Vector2(x0 + 12f + ImGui.CalcTextSize(r.Name).X, ty + lineH / 2f - ImGui.GetScrollY());
+                ImGui.GetWindowDrawList().AddLine(a, a with { X = ImGui.GetWindowPos().X + x0 + width - 4f },
+                    ImGui.GetColorU32(ImGuiCol.Separator));
+                continue;
+            }
             ImGui.PushID(i);
             ImGui.SetCursorPos(new Vector2(x0, y));
             var onStar = r.FavKey.Length > 0 && ImGui.GetMousePos().X - ImGui.GetCursorScreenPos().X < lead - 2f;
@@ -2904,11 +2964,11 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         ImGui.SameLine();
         var snap = _config.SnapSeatedPoses;
-        if (ImGui.Checkbox("Use chair", ref snap)) { _config.SnapSeatedPoses = snap; _pi.SavePluginConfig(_config); }
+        if (ImGui.Checkbox("Snap to seat", ref snap)) { _config.SnapSeatedPoses = snap; _pi.SavePluginConfig(_config); }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("On: a chair, bench or stool pose played on yourself first does a native /sit, so the game\n" +
-                             "snaps you into the nearest seat, then plays the pose there. Already seated: plays in place.\n" +
-                             "Off: the pose plays wherever you stand.");
+            ImGui.SetTooltip("Works like /sit: a chair, bench or stool pose played on yourself first sits you down,\n" +
+                             "so the game snaps you onto the nearest seat, then the pose plays there.\n" +
+                             "Already seated: plays in place. Off: the pose plays wherever you stand.");
         ImGui.SameLine();
         var hold = _config.HoldEmote;
         if (ImGui.Checkbox("Hold emote", ref hold)) { _config.HoldEmote = hold; _pi.SavePluginConfig(_config); }
@@ -2961,7 +3021,8 @@ public sealed partial class MainWindow : Window, IDisposable
         var holdEnd = HoldsEnding(e);
         var holds = e.Play != PosePlay.Once || holdEnd;
         var hand = _config.PoseHand == "auto" && e.Prop != null ? e.Prop.Label.ToLowerInvariant() : "";
-        var sub = showGroup ? (hand.Length > 0 ? $"{group} · {hand}" : group) : hand;
+        var where = showGroup && e.Posture != "Standing" ? $"{group} · {e.Posture.ToLowerInvariant()}" : group;
+        var sub = showGroup ? (hand.Length > 0 ? $"{where} · {hand}" : where) : hand;
         var tip = (holdEnd ? "Plays once, then holds its ending until you move or Reset to Normal." : ModeText(e.Play))
                   + (e.Note.Length > 0 ? $"\n{e.Note}" : "")
                   + (e.Prop != null ? $"\nAuto-prop: {e.Prop.Label}" : "") + NativeBodiesLine(e) + $"\n{group} · {e.Key} · {e.Id}";
@@ -3021,24 +3082,47 @@ public sealed partial class MainWindow : Window, IDisposable
     /// search always looks across EVERY pose group, so the DM never has to guess the group first.</summary>
     private void DrawPosesPane(ICharacter? target, int body, string? group)
     {
-        var groups = _poses.PosesFor(body);
+        var groups = PoseGroups(body);
         if (groups.Count == 0) { ImGui.TextDisabled("No poses exist for this body."); return; }
-        DrawHandPicker(target, 220f);
+        DrawHandPicker(target, 190f);
         PoseToggles();
         SearchBox(0f);
         var searching = _animFilter.Trim().Length > 0;
         var all = searching || group == null;
-        var rows = (all
-                ? groups.SelectMany(g => g.Items.Select(e => (E: e, G: g.Name))).Where(x => Matches(x.E.Name))
-                : (groups.FirstOrDefault(g => g.Name == group)?.Items ?? []).Select(e => (E: e, G: group!))).ToList();
-        DrawRows("##poserows", rows, x => PoseView(x.E, x.G, all),
-            x => { if (target != null) PlayLibEntry(x.E, target, skill: false); });
+        // Rows carry the entry's ACTIVITY section (its glyph and tooltip) whichever way the rail groups.
+        var rows = new List<(LibEntry? E, string G)>();
+        if (all)
+            rows.AddRange(groups.SelectMany(g => g.Items).Where(e => Matches(e.Name)).Select(e => ((LibEntry?)e, _poses.SectionOf(e))));
+        else
+        {
+            // b84: inside one group, the OTHER axis divides the rows (by activity: position dividers; by position:
+            // activity dividers). One divider-free list when everything shares the same one.
+            var items = groups.FirstOrDefault(g => g.Name == group)?.Items ?? [];
+            var byPos = PoseByPosition;
+            string Div(LibEntry e) => byPos ? _poses.SectionOf(e) : e.Posture;
+            var ordered = byPos ? items.ToList()
+                : items.OrderBy(e => Array.IndexOf(PoseLibrary.PositionOrder, e.Posture)).ToList();   // stable: keeps name order
+            var split = ordered.Select(Div).Distinct().Count() > 1;
+            string? last = null;
+            foreach (var e in ordered)
+            {
+                if (split && Div(e) != last) rows.Add((null, last = Div(e)));
+                rows.Add((e, _poses.SectionOf(e)));
+            }
+        }
+        DrawRows("##poserows", rows, x => x.E is { } e ? PoseView(e, x.G, all) : new RowView(x.G, 0, default, "", false, "", Header: true),
+            x => { if (target != null && x.E != null) PlayLibEntry(x.E, target, skill: false); });
     }
+
+    private bool PoseByPosition => _config.PoseGroupBy == "position";
+
+    /// <summary>b84: the rail's pose groups: activity sections, or positions (standing, on a chair, lying...).</summary>
+    private IReadOnlyList<LibGroup> PoseGroups(int body) => PoseByPosition ? _poses.PositionsFor(body) : _poses.PosesFor(body);
 
     /// <summary>b27: one search over everything a human can play: emotes, every pose group and job skills.</summary>
     private void DrawSearchAllPane(ICharacter? target, int body)
     {
-        DrawHandPicker(target, 220f);
+        DrawHandPicker(target, 190f);
         PoseToggles();
         SearchBox(0f);
         if (_animFilter.Trim().Length == 0)
@@ -3269,70 +3353,85 @@ public sealed partial class MainWindow : Window, IDisposable
 
     // ---- "In hand": props for poses ----------------------------------------------------------------------
 
-    private string HandLabel()
-    {
-        var m = _config.PoseHand;
-        if (m == "empty") return "In hand: nothing";
-        if (m == "weapon") return "In hand: my weapon";
-        if (m.StartsWith("prop:", StringComparison.Ordinal))
-            return "In hand: " + (_poses.Props.FirstOrDefault(p => PropKey(p) == m)?.Name ?? "prop");
-        return "In hand: auto";
-    }
-
     private static string PropKey(HandProp p) => $"prop:{p.Set},{p.Base},{p.Variant}";
 
-    /// <summary>The "In hand" picker: Auto (the pose's own prop where it has one, else empty hands — the default),
-    /// nothing, my weapon, or any of the ~800 named props (searchable). Changing it re-dresses a held pose now.</summary>
+    /// <summary>b85: the two hand pickers (right = the main hand, left = the off hand). Each: Auto (the pose's own
+    /// prop for that hand, else nothing), Nothing, or any prop. "My weapon" lives on the right picker and gives both
+    /// hands back their weapons, so the left one stands down while it is chosen.</summary>
     private void DrawHandPicker(ICharacter? target, float width)
     {
-        ImGui.SetNextItemWidth(width);
-        if (ImGui.BeginCombo("##handpick", HandLabel(), ImGuiComboFlags.HeightLarge))
-        {
-            if (ImGui.Selectable("Auto: the pose's own prop, else nothing", _config.PoseHand == "auto")) SetHand("auto", target);
-            if (ImGui.Selectable("Nothing (empty hands)", _config.PoseHand == "empty")) SetHand("empty", target);
-            if (ImGui.Selectable("My weapon", _config.PoseHand == "weapon")) SetHand("weapon", target);
-            ImGui.Separator();
-            ImGui.SetNextItemWidth(-1f);
-            ImGui.InputTextWithHint("##propsearch", "Search props (cup, pipe, book…)", ref _propSearch, 48);
-            var q = _propSearch.Trim();
-            var shown = 0;
-            foreach (var p in _poses.Props)
-            {
-                if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
-                if (++shown > 300) { ImGui.TextDisabled("…type to narrow the list"); break; }
-                ImGui.PushID(shown);
-                if (ImGui.Selectable(p.Name, _config.PoseHand == PropKey(p))) SetHand(PropKey(p), target);
-                ImGui.PopID();
-            }
-            ImGui.EndCombo();
-        }
+        var weapon = _config.PoseHand == "weapon";
+        DrawHandCombo("##handR", "Right", _config.PoseHand, m => SetHand(m, null, target), allowWeapon: true, width);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("What the hand holds while posing. Auto gives drinking poses a cup, smoking a pipe,\n" +
-                             "reading a book and so on, and empties the hand otherwise (so your weapon never\n" +
-                             "appears in it). Reset to Normal gives the weapon back. Visual only, your screen.");
+            ImGui.SetTooltip("What the right hand holds while posing. Auto gives drinking poses a cup, smoking a pipe,\n" +
+                             "reading a book and so on, and empties the hand otherwise (so your weapon never appears\n" +
+                             "in it). My weapon keeps both weapons. Reset to Normal gives the weapons back.");
+        ImGui.SameLine();
+        using (new Disabled(weapon))
+            DrawHandCombo("##handL", "Left", weapon ? "weapon" : _config.PoseHandOff, m => SetHand(null, m, target), allowWeapon: false, width);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(weapon ? "Both hands keep their weapons while the right hand is on My weapon."
+                                    : "What the left hand holds: the quill's notepad, the chopsticks' bowl, a second prop of your own.\n" +
+                                      "Auto takes the pose's own second prop, where the game gives it one.");
     }
 
-    private void SetHand(string mode, ICharacter? target)
+    private void DrawHandCombo(string id, string hand, string mode, Action<string> set, bool allowWeapon, float width)
     {
-        _config.PoseHand = mode;
-        _pi.SavePluginConfig(_config);
-        if (target != null && _guise.HasPoseHand(target.ObjectIndex)) ApplyHand(target, _lastPose);
+        var shown = mode switch
+        {
+            "empty" => "nothing", "weapon" => "my weapon",
+            _ when mode.StartsWith("prop:", StringComparison.Ordinal) => _poses.Props.FirstOrDefault(p => PropKey(p) == mode)?.Name ?? "prop",
+            _ => "auto",
+        };
+        ImGui.SetNextItemWidth(width);
+        if (!ImGui.BeginCombo(id, $"{hand}: {shown}", ImGuiComboFlags.HeightLarge)) return;
+        if (ImGui.Selectable("Auto: the pose's own prop, else nothing", mode == "auto")) set("auto");
+        if (ImGui.Selectable("Nothing (empty hand)", mode == "empty")) set("empty");
+        if (allowWeapon && ImGui.Selectable("My weapon (both hands)", mode == "weapon")) set("weapon");
+        ImGui.Separator();
+        ImGui.SetNextItemWidth(-1f);
+        ImGui.InputTextWithHint("##propsearch", "Search props (cup, pipe, book…)", ref _propSearch, 48);
+        var q = _propSearch.Trim();
+        var n = 0;
+        foreach (var p in _poses.Props)
+        {
+            if (q.Length > 0 && !p.Name.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+            if (++n > 300) { ImGui.TextDisabled("…type to narrow the list"); break; }
+            ImGui.PushID(n);
+            if (ImGui.Selectable(p.Name, mode == PropKey(p))) set(PropKey(p));
+            ImGui.PopID();
+        }
+        ImGui.EndCombo();
     }
 
-    /// <summary>Dress the hand for a pose per the picker: weapon = give it back; nothing = empty; auto = the
-    /// entry's own prop else empty; a specific prop = that prop.</summary>
+    private void SetHand(string? right, string? left, ICharacter? target)
+    {
+        if (right != null) _config.PoseHand = right;
+        if (left != null) _config.PoseHandOff = left;
+        _pi.SavePluginConfig(_config);
+        if (target == null) return;
+        if (_guise.HasPoseHand(target.ObjectIndex)) ApplyHand(target, _lastPose);          // a held pose: re-dress it now
+        else if (_lastPose is { } last && _config.PoseHand != "weapon") PlayLibEntry(last, target, false);  // b80 (DM): the pose ended; play it again with the new pick
+    }
+
+    /// <summary>Dress both hands for a pose per the two pickers. Returns what went in, as one HandProp (main, with
+    /// the off-hand prop as Second; or a lone off-hand prop flagged OffHand) for the animated-prop wait.</summary>
     private HandProp? ApplyHand(ICharacter target, LibEntry? e)
     {
-        var m = _config.PoseHand;
-        if (m == "weapon") { HandRestore(target); return null; }
-        HandProp? prop = m == "auto" ? e?.Prop
-                       : m.StartsWith("prop:", StringComparison.Ordinal) ? _poses.Props.FirstOrDefault(p => PropKey(p) == m)
-                       : null;
-        if (prop == null) { HandSet(target, null); return null; }
-        HandSet(target, new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId
-            { Id = prop.Set, Type = prop.Base, Variant = prop.Variant }, prop.OffHand,
-            prop.Second is { } o ? new FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId { Id = o.Set, Type = o.Base, Variant = o.Variant } : null);
-        return prop;
+        if (_config.PoseHand == "weapon") { HandRestore(target); return null; }
+        var ep = e?.Prop;
+        var autoMain = ep is { OffHand: false } ? ep with { Second = null } : null;
+        var autoOff = ep is null ? null : ep.OffHand ? ep with { OffHand = false, Second = null } : ep.Second;
+        HandProp? Pick(string m, HandProp? auto) => m == "auto" ? auto
+            : m.StartsWith("prop:", StringComparison.Ordinal) ? _poses.Props.FirstOrDefault(p => PropKey(p) == m) : null;
+        static FFXIVClientStructs.FFXIV.Client.Game.Character.WeaponModelId Id(HandProp p)
+            => new() { Id = p.Set, Type = p.Base, Variant = p.Variant };
+        var main = Pick(_config.PoseHand, autoMain);
+        var off = Pick(_config.PoseHandOff, autoOff);
+        if (main == null && off == null) { HandSet(target, null); return null; }
+        if (main == null) { HandSet(target, Id(off!), offHand: true); return off! with { OffHand = true, Second = null }; }
+        HandSet(target, Id(main), false, off is null ? null : Id(off));
+        return main with { OffHand = false, Second = off is null ? null : off with { OffHand = true, Second = null } };
     }
 
     /// <summary>Play a library entry through the tab's funnels (hold = Loop + held-loop report; intro-hold =

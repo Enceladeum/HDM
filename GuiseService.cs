@@ -140,6 +140,11 @@ public sealed unsafe class GuiseService : IDisposable
     // plugin (a few-cm difference is left alone; a full reset toward 0 is re-applied).
     private readonly Dictionary<int, float> _vOffsets = [];
     private const float OffsetDrift = 0.05f;
+    // b85: a horizontal nudge (forward/back, left/right of where the actor FACES, in yalms), also a draw-only offset.
+    // Stored facing-relative and turned into world X/Z every frame, so it follows the actor when it turns (the DM:
+    // leaning over a table whose collision starts further out than the table you see).
+    private readonly Dictionary<int, (float Fwd, float Side)> _hOffsets = [];
+    private const float HDrift = 0.01f;
 
     // objectIndex -> hidden: the DM has pulled their actor out of the render entirely ("I'm running
     // this scene but I'm not physically here"). Implemented as a held DisableDraw — the same teardown
@@ -702,6 +707,34 @@ public sealed unsafe class GuiseService : IDisposable
     /// <summary>The vertical draw offset currently dialed in for this actor (0 if none) — UI slider read-back.</summary>
     public float GetVerticalOffset(int objectIndex) => _vOffsets.GetValueOrDefault(objectIndex);
 
+    /// <summary>b85: nudge where the model is DRAWN forward/back and left/right of its facing (yalms). The character
+    /// itself does not move; the nudge turns with it. (0, 0) clears it.</summary>
+    public void SetHorizontalOffset(ICharacter chara, float fwd, float side)
+    {
+        var native = (CSCharacter*)chara.Address;
+        if (native == null) return;
+        var idx = chara.ObjectIndex;
+        if (MathF.Abs(fwd) < 0.001f && MathF.Abs(side) < 0.001f) { DropHorizontal(idx, native); return; }
+        _hOffsets[idx] = (fwd, side);
+        var (x, z) = WorldXZ(native, fwd, side);
+        native->GameObject.SetDrawOffset(x, native->GameObject.DrawOffset.Y, z);
+    }
+
+    public (float Fwd, float Side) GetHorizontalOffset(int objectIndex) => _hOffsets.GetValueOrDefault(objectIndex);
+
+    // Facing yaw r looks along (sin r, cos r) in world X/Z; the actor's right hand points along (-cos r, sin r).
+    private static (float X, float Z) WorldXZ(CSCharacter* native, float fwd, float side)
+    {
+        var r = native->GameObject.Rotation;
+        return (fwd * MathF.Sin(r) - side * MathF.Cos(r), fwd * MathF.Cos(r) + side * MathF.Sin(r));
+    }
+
+    private void DropHorizontal(int idx, CSCharacter* native)
+    {
+        if (!_hOffsets.Remove(idx) || native == null) return;
+        native->GameObject.SetDrawOffset(0f, native->GameObject.DrawOffset.Y, 0f);
+    }
+
     /// <summary>True if this actor is currently hidden from the render (see <see cref="SetHidden"/>) — the UI toggle reads this.</summary>
     public bool IsHidden(int objectIndex) => _hidden.Contains(objectIndex);
 
@@ -780,6 +813,7 @@ public sealed unsafe class GuiseService : IDisposable
         if (native == null) { onSettled?.Invoke(); return; }
 
         // Drop any dialed-in elevation so a reverted character isn't left floating or sunk.
+        DropHorizontal(chara.ObjectIndex, native);
         if (_vOffsets.Remove(chara.ObjectIndex))
         {
             var cur = native->GameObject.DrawOffset;
@@ -837,6 +871,7 @@ public sealed unsafe class GuiseService : IDisposable
         var cur = native->GameObject.DrawOffset;
         native->GameObject.SetDrawOffset(cur.X, 0f, cur.Z);
         _vOffsets.Remove(localPlayer.ObjectIndex);
+        DropHorizontal(localPlayer.ObjectIndex, native);
         _hidden.Remove(localPlayer.ObjectIndex);
         _appliedGuises.Remove(localPlayer.ObjectIndex);
         // If a self-disguise had written an NPC weapon, restore the DM's own via LoadWeapon after the rebuild
@@ -871,6 +906,7 @@ public sealed unsafe class GuiseService : IDisposable
         // Persistent fields FIRST — the ones that leak past logout, and the Human-guise elevation the model
         // path below wouldn't cover (a Glamourer guise lifts through GuiseService with no _originals capture).
         // Zero the managed lift and un-hide unconditionally.
+        DropHorizontal(idx, native);
         if (_vOffsets.Remove(idx))
         {
             var cur = native->GameObject.DrawOffset;
@@ -943,6 +979,7 @@ public sealed unsafe class GuiseService : IDisposable
         DropApplied(objectIndex, "Forget (puppet despawn/cleanup)");
         _redraws.Remove(objectIndex);
         _vOffsets.Remove(objectIndex);
+        _hOffsets.Remove(objectIndex);
         _hidden.Remove(objectIndex);
     }
 
@@ -980,6 +1017,9 @@ public sealed unsafe class GuiseService : IDisposable
             }
         }
         _vOffsets.Clear();
+        foreach (var idx in new List<int>(_hOffsets.Keys))
+            if (_objects[idx] is ICharacter c && c.Address != nint.Zero) DropHorizontal(idx, (CSCharacter*)c.Address);
+        _hOffsets.Clear();
     }
 
     private void BeginRedraw(int objectIndex, CSCharacter* native, MobRow? thenRow, float? thenScale, Action? thenApply = null)
@@ -1108,6 +1148,14 @@ public sealed unsafe class GuiseService : IDisposable
     // few-cm difference is left alone; a full reset toward 0 is re-applied). Cheap when idle.
     private void ReassertOffsets()
     {
+        foreach (var (idx, h) in _hOffsets)
+        {
+            if (_objects[idx] is not ICharacter hc || hc.Address == nint.Zero) continue;
+            var hn = (CSCharacter*)hc.Address;
+            var (x, z) = WorldXZ(hn, h.Fwd, h.Side);
+            var hcur = hn->GameObject.DrawOffset;
+            if (MathF.Abs(hcur.X - x) > HDrift || MathF.Abs(hcur.Z - z) > HDrift) hn->GameObject.SetDrawOffset(x, hcur.Y, z);
+        }
         if (_vOffsets.Count == 0) return;
         foreach (var (idx, want) in _vOffsets)
         {
@@ -1285,7 +1333,7 @@ public sealed unsafe class GuiseService : IDisposable
         if (_appliedGuises.Count > 0) _log.Information($"Guise: OnLogout sanitising own body + dropping heal-tracking ({_appliedGuises.Count} guise(s)).");
         try { SanitizeLocalPlayer(restoreVisual: false); }
         catch (Exception e) { _log.Error(e, "Guise: OnLogout SanitizeLocalPlayer failed"); }
-        _originals.Clear(); _originalWeapons.Clear(); _currentKind.Clear(); _appliedGuises.Clear(); _redraws.Clear(); _vOffsets.Clear(); _hidden.Clear();
+        _originals.Clear(); _originalWeapons.Clear(); _currentKind.Clear(); _appliedGuises.Clear(); _redraws.Clear(); _vOffsets.Clear(); _hOffsets.Clear(); _hidden.Clear();
     }
 
     /// <summary>Drop every tracked index EXCEPT <paramref name="keep"/> (the local player) across all the
@@ -1298,6 +1346,7 @@ public sealed unsafe class GuiseService : IDisposable
         foreach (var k in new List<int>(_currentKind.Keys))     if (k != keep) _currentKind.Remove(k);
         foreach (var k in new List<int>(_appliedGuises.Keys)) if (k != keep) DropApplied(k, "DropAllExcept (zone change)");
         foreach (var k in new List<int>(_vOffsets.Keys))      if (k != keep) _vOffsets.Remove(k);
+        foreach (var k in new List<int>(_hOffsets.Keys))      if (k != keep) _hOffsets.Remove(k);
         _hidden.RemoveWhere(k => k != keep);
     }
 

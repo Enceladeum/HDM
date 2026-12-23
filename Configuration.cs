@@ -19,6 +19,10 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>b21: what a library pose puts in the hand. "auto" (default) = the pose's own prop (cup, pipe, book…)
     /// where it has one, else empty hands; "empty"; "weapon" (leave the real weapon); or "prop:Set,Base,Variant".</summary>
     public string PoseHand { get; set; } = "auto";
+    /// <summary>b85: the left (off) hand's pick, same values as PoseHand minus "weapon" (My weapon on the right covers both).</summary>
+    public string PoseHandOff { get; set; } = "auto";
+    /// <summary>b84: how the Stage rail groups poses: "activity" (what the pose does) or "position" (standing, chair, lying...).</summary>
+    public string PoseGroupBy { get; set; } = "activity";
 
     /// <summary>b25: bookmarked animations (the Animations tab's ★ / Favourites section). Keys: emote:&lt;EmoteRowId&gt;,
     /// pose:&lt;id&gt;, skill:&lt;id&gt;, tl:&lt;id&gt;, mob:&lt;skel&gt;:&lt;id&gt;, combo:&lt;skel&gt;:&lt;intro&gt;:&lt;hold&gt;.</summary>

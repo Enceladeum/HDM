@@ -57,8 +57,15 @@ public sealed class UniversalPoses : IDisposable
     private Dictionary<string, string>? _swaps;           // built once, in the background
     private bool _registered;
     private bool _disposed;
-    private readonly string _refitDir;
+    private string _refitDir;
+    private readonly string _oldRefitDir;
+    private readonly GetModDirectory _modDir;
     private readonly HashSet<(int Body, string Key)> _refitted = new();
+#if HDM_TESTING
+    private const string RefitFolder = "HDMT borrowed poses";
+#else
+    private const string RefitFolder = "HDM borrowed poses";
+#endif
 
     /// <summary>b59: refitted animations on disk (count, bytes) once the background pass is done.</summary>
     public (int Files, long Bytes) RefitCache { get; private set; }
@@ -69,7 +76,16 @@ public sealed class UniversalPoses : IDisposable
                           Configuration config, PoseLibrary poses, INotificationManager? notifications = null)
     {
         _framework = framework; _data = data; _log = log; _config = config; _poses = poses; _notifications = notifications;
-        _refitDir = Path.Combine(pi.ConfigDirectory.FullName, "refit");
+#if HDM_TESTING
+        // b83: HDMT and prod HDM share one config folder when co-loaded, and both ran this pass on the same cache at
+        // load (manifest.tsv locked by the other copy). A test build may also carry a different pose list, and each
+        // copy would delete the other's files. The test build keeps its own cache.
+        _oldRefitDir = Path.Combine(pi.ConfigDirectory.FullName, "refit-hdmt");
+#else
+        _oldRefitDir = Path.Combine(pi.ConfigDirectory.FullName, "refit");
+#endif
+        _refitDir = _oldRefitDir;
+        _modDir = new GetModDirectory(pi);
         _add = new AddTemporaryModAll(pi);
         _remove = new RemoveTemporaryModAll(pi);
         // Penumbra (re)loaded after us: its temporary mods start empty, so register again.
@@ -157,6 +173,7 @@ public sealed class UniversalPoses : IDisposable
         int links = 0, copies = 0;
         try
         {
+            _refitDir = RefitRoot();
             Directory.CreateDirectory(_refitDir);
             var manifestFile = Path.Combine(_refitDir, "manifest.tsv");
             var game = GameVersion();
@@ -265,7 +282,14 @@ public sealed class UniversalPoses : IDisposable
                     if (failed++ < 5) _log.Warning($"UniversalPoses: refit of {key} c{donor:D4} -> c{Anchor:D4} failed: {e.Message}");
                 }
             }
-            File.WriteAllLines(manifestFile, manifest);
+            // The manifest is only a cache index: failing to write it costs a slower next load, never this one.
+            try
+            {
+                var mtmp = $"{manifestFile}.{Environment.ProcessId}.tmp";
+                File.WriteAllLines(mtmp, manifest);
+                File.Move(mtmp, manifestFile, true);
+            }
+            catch (Exception e) { _log.Warning($"UniversalPoses: could not save the cache index ({e.Message}); the next load re-checks the files."); }
             // Files from an older game or an old pose list: gone.
             var keepPaths = new HashSet<string>(keep, StringComparer.OrdinalIgnoreCase);
             foreach (var f in Directory.EnumerateFiles(_refitDir, "*.pap*", SearchOption.AllDirectories))
@@ -300,6 +324,55 @@ public sealed class UniversalPoses : IDisposable
                 }
                 catch (Exception e) { _log.Error(e, "UniversalPoses: handing the refits to Penumbra failed."); }
             });
+        }
+    }
+
+    /// <summary>b86: where the refitted files live. Sync plugins upload every modded
+    /// file a character uses, and only know files under Penumbra's mod folder or their own cache: one threw on a
+    /// refit in HDM's config folder and dropped the whole character, so nothing synced (DM, 23 Dec). The cache is now
+    /// a mod folder of its own in Penumbra's mod directory. It carries a meta.json, because Penumbra flags any folder
+    /// without one as a broken mod, and no option lists the files, so turning the mod on changes nothing: HDM still
+    /// applies them through its temporary mod. Bonus: peers without HDM now receive the borrowed pose through sync.
+    /// Without a usable Penumbra mod folder, the old config-folder cache stays (nothing to sync there anyway).</summary>
+    private string RefitRoot()
+    {
+        string? modDir = null;
+        try { modDir = _modDir.Invoke(); } catch { /* Penumbra not up */ }
+        if (string.IsNullOrEmpty(modDir) || !Directory.Exists(modDir))
+        {
+            _log.Information("UniversalPoses: no Penumbra mod folder; borrowed poses are cached in HDM's config folder.");
+            return _oldRefitDir;
+        }
+        var root = Path.Combine(modDir, RefitFolder);
+        try
+        {
+            // Same drive: move the old cache over (hard links survive a move). Otherwise it is regenerated once.
+            if (Directory.Exists(_oldRefitDir) && !Directory.Exists(root))
+                try { Directory.Move(_oldRefitDir, root); _log.Information($"UniversalPoses: moved the refit cache to {root}."); }
+                catch (IOException) { /* another drive */ }
+            Directory.CreateDirectory(root);
+            var meta = Path.Combine(root, "meta.json");
+            var json = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                FileVersion = 3,
+                Name = RefitFolder,
+                Author = "HDM",
+                Description = "Poses HDM borrows between races, refitted to each body from your own game files. " +
+                              "HDM applies them itself: this mod does nothing when enabled, and you can leave it off. " +
+                              "Deleting it is safe; HDM rebuilds it on its next load.",
+                Version = "",
+                Website = "",
+                ModTags = new[] { "HDM" },
+            }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+            if (!File.Exists(meta) || File.ReadAllText(meta) != json) File.WriteAllText(meta, json);
+            if (Directory.Exists(_oldRefitDir))
+                try { Directory.Delete(_oldRefitDir, true); } catch { /* in use: next load */ }
+            return root;
+        }
+        catch (Exception e)
+        {
+            _log.Warning($"UniversalPoses: could not use {root} ({e.Message}); borrowed poses are cached in HDM's config folder.");
+            return _oldRefitDir;
         }
     }
 

@@ -22,7 +22,7 @@ namespace HDM;
 ///  5. The file is rebound to the receiver's skeleton (binding name, track indices, PAP header body).
 /// Everything is read from the player's own game files at runtime; nothing derived from game data ships with HDM.
 /// </summary>
-public static class PapRetarget
+public static partial class PapRetarget
 {
     /// <summary>Bump when the output for the same inputs changes (it is part of the cache key).</summary>
     public const int Version = 2;   // 2 (b69): attachment points at scale 1; n_hhiji scale held at 1 on bodies that never scale it

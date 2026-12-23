@@ -18,7 +18,7 @@ public enum PosePlay { Once, Hold, IntroHold }
 /// <summary>One named, playable library entry: a pose, gesture, warp or job skill. Ids stay internal (tooltip
 /// only) — the DM picks by name and group, never by timeline id.</summary>
 public sealed record LibEntry(string Name, PosePlay Play, ushort Id, ushort HoldId, string Key, string Note = "",
-                              uint Icon = 0, HandProp? Prop = null);
+                              uint Icon = 0, HandProp? Prop = null, string Posture = "Standing");
 
 /// <summary>A hand prop: a weapon-slot model (Set/Base/Variant) loaded into the main hand while posing — the way
 /// the game's own cutscene props work. From Data/props.csv (Anamnesis, MIT).</summary>
@@ -88,7 +88,7 @@ public sealed class PoseLibrary
                 if (k.Length > 0 && row.RowId <= ushort.MaxValue) _keyById[(ushort)row.RowId] = k;
             }
             _npcProps = BuildNpcProps(data, log);   // b57: the game's own pose -> prop pairing
-            Poses = AttachAutoProps(BuildPoses());
+            Poses = PlacePending(AttachAutoProps(BuildPoses()));
             log.Information($"PoseLibrary: {Poses.Sum(g => g.Items.Count)} poses in {Poses.Count} groups, " +
                             $"{Poses.Sum(g => g.Items.Count(e => e.Prop != null))} with an auto-prop.");
         }
@@ -129,35 +129,71 @@ public sealed class PoseLibrary
         (5643, "Light warp"), (5644, "Ninja vanish"), (6192, "Forced warp"), (8488, "Return"),
     ];
 
-    // Keyword groups for the uncurated event poses, first match wins (order matters: a chair pose is "On a chair"
-    // before anything else; "ground_tired" is Hurt before "On the ground"). b27: matched against WHOLE WORDS of the stem
-    // (split on '_' and digits), not substrings, so "bread" is no longer "read" and "paint" is no longer "pain".
-    // Token forms: "x" = a word starting with x; "x$" = a word that IS x; "a_b" = that phrase in the stem.
-    // Validated offline against all 1,084 event keys.
-    private static readonly (string Group, string[] Tokens)[] Keywords =
+    // b84 (F-21): poses group on TWO axes, from a reviewed taxonomy of every pose stem:
+    // the ACTIVITY (what the pose is doing: the section) and the POSITION (standing, on a chair, lying...). The Stage
+    // rail groups by either one; the other axis divides the rows inside a group. Keywords match WHOLE WORDS of the stem
+    // (split on '_' and digits), first match wins. Token forms: "x" = a word starting with x; "x$" = a word that IS x;
+    // "a_b" = that phrase in the stem.
+    private static readonly (string Group, string[] Tokens)[] Positions =
     [
-        ("On a chair", "chair seat bench stool sofa box_sit handrail_sit katana_chair_sit".Split(' ')),
-        ("Hurt & collapse", "damage pain$ painful hurt injur suffer collapse faint dying dead ded$ stagger crawl exhaust wound bleed tired sick dizzy knockdown fall blowaway explosion groggy vomit nausea shudder chest_pain hold_head".Split(' ')),
-        ("Lying", "lie$ lie lying sleep nap$ nap snooze lay$ bed$ float".Split(' ')),
-        ("Prayer & ceremony", "pray worship salute ceremony ritual oath bless healing jp_bow gentleman_bow greeting_respect".Split(' ')),
+        ("Lying", "lie$ lie lying sleep nap$ nap snooze lay$ bed$ float faint dead ded$ dying knockdown down_pose downpose playdead".Split(' ')),
+        ("On a chair", "chair seat bench stool sofa box_sit handrail_sit katana_chair_sit throne".Split(' ')),
         ("Kneeling", "kneel knee seiza both_knees".Split(' ')),
         ("On the ground", "sit$ sit ground floor agura stroke_sit rock_sit peep_sit".Split(' ')),
-        ("Crouching", "crouch squat stoop headdown hang_body hang_down hangdman".Split(' ')),
-        ("Sorrow", "cry$ sad sob weep grief mourn tear regret sorry depress orz sulk sigh disappoint".Split(' ')),
-        ("Fear", "fear scare cower shiver tremble panic cold$ startle frighten escape captured bind jail hand_cold".Split(' ')),
-        ("Anger & provoking", "angry anger rage furious threat annoy provoke come_on menace brawl catfight".Split(' ')),
-        ("Joy", "laugh joy happy cheer clap smile celebrat celeb toast excited appreciat confetti special_joy gal_peace skillget soulget relicget zodiacget kettleget spirit".Split(' ')),
-        ("Performing", "dance danc sing$ song harp$ bowharp perform play appeal sexy flute drum lute piano morin psyllium pirouette".Split(' ')),
-        ("Eating & drinking", "eat drink tea$ food meal cup$ bottle sake tobacco glass_set hotdrink tequila juice soup mug tumbler alcohol drunk drunker bite".Split(' ')),
-        ("Talking", "talk speech speak explain guide call shout coach direction announce lecture order teach strategy_meeting school_lesson".Split(' ')),
-        ("Battle & weapons", "battle guard stance sword spear bow$ bow_action bow_repair minstrel_bow yumi axe dagger attack fight fighter swing shoot magic cast shield warming_up harpoon archer colosseum rogue skirmish grapple sasumata katana gun gunblade weapon mock_battle samurai soldier ninja gladiator snipe practice_swing bandit chaser flamethrower gravity_beam tractor_beam verthunder arcanist astrologian machinist divination".Split(' ')),
-        ("Crafting & chores", "work working carry dig diggy hammer sledgehammer craft cook$ cooking chef write memo sweep broom scrub box lift fish fishing angler chop woodchop leather carpenter smith alchemist weav weaving tailor grass water manure plow brush shine sprinkle harvest clean wash washing wipe repair build saw paint spray sew forge rack shop waiter sell serve deliver count$ box_count money ledger mineral mat_remove maintenance drill welding vacuum machine panel_operation rammer cannon knead bake make mowing reaping salt sculptor shipbuilder sharpen snow_removal scoop milking sericulture plane$ kitchen dust_off draw_picture lantern_drawing growth_promoter feeding gather scavenge pick_up brick farmer coffee fitting bike check_item".Split(' ')),
-        ("Thinking & worry", "think ponder worr trouble confus question doubt look search review read$ read reading study listen wonder watch fidget mysterious observe peep inspiration perceive take_look onlooker uneasy caution muse".Split(' ')),
-        ("Reactions", "reaction shock surprise nod yes$ no$ please thank greet greeting wave attention agree deny add_ point beckon hand$ byebye give welcome blushing shy myself oneself finger_snap scratch touch_cheeks comfort$ cling protect rescue hold_out baby".Split(' ')),
-        ("Animals & mounts", "chocobo horse cat$ dog bird pet$ feed alpaca punuty ride riding mount".Split(' ')),
-        ("Walking", "walk run$ step stroll wander jump bound fly_away".Split(' ')),
-        ("Standing & idle", "stand idle wait wall lean rest pose base comfortable old_person cute_stand arms$ adjust equip mask gird lipstick necklace stretch yawn breath inhale exhale sniff waist rubbing_hands table_elbow push_up pull_up".Split(' ')),
+        ("Crouching", "crouch squat stoop headdown".Split(' ')),
+        ("Hanging", "hang_body hang_down hangdman hermes_hang_down get_on_handrail".Split(' ')),
+        ("Moving", "walk run$ step stroll wander jump fly_away ride riding".Split(' ')),
     ];
+
+    /// <summary>The order positions appear in (rail in "By position", dividers in "By activity").</summary>
+    public static readonly string[] PositionOrder =
+        ["Standing", "On a chair", "On the ground", "Kneeling", "Crouching", "Lying", "Hanging", "Moving"];
+
+    private static readonly (string Group, string[] Tokens)[] Keywords =
+    [
+        ("Hurt & collapse", "damage pain$ painful hurt injur suffer collapse faint dying dead ded$ stagger crawl exhaust wound bleed tired sick dizzy knockdown fall blowaway explosion groggy vomit nausea shudder chest_pain hold_head downpose".Split(' ')),
+        ("Reading & writing", "read$ reading book memo write writing letter scroll paper note ledger study pen$ handbills map$ document report sign$ notebook".Split(' ')),
+        ("Eating & drinking", "eat drink tea$ food meal cup$ bottle sake tobacco smoke pipe glass_set hotdrink tequila juice soup mug tumbler alcohol drunk drunker bite bread cake candy cookie dumpling rice sushi taco onigiri ice_cream coffee toast".Split(' ')),
+        ("Music & dance", "dance danc sing$ song harp$ bowharp perform appeal sexy flute drum lute piano morin psyllium pirouette samisen juggl".Split(' ')),
+        ("Magic & casting", "magic cast spell divination astrologian arcanist verthunder conjur incant summon".Split(' ')),
+        ("Guarding & stances", "guard bodyguard stance warming_up soldier sentry patrol".Split(' ')),
+        ("Combat & weapons", "battle stance sword spear bow_action yumi axe dagger attack fight fighter swing shoot shield warming_up harpoon archer colosseum rogue skirmish grapple sasumata katana gun gunblade weapon mock_battle samurai soldier ninja gladiator snipe practice_swing bandit chaser flamethrower guard".Split(' ')),
+        ("Cooking", "cook$ cooking chef knead bake kitchen ladle stir".Split(' ')),
+        ("Crafting & tools", "working$ working maining hammer sledgehammer craft leather carpenter smith alchemist weav weaving tailor saw sew forge repair maintenance drill welding machine panel_operation sculptor shipbuilder sharpen test_tube beaker paint draw_picture lantern_drawing build".Split(' ')),
+        ("Farming & gathering", "dig diggy grass water manure plow harvest mowing reaping milking sericulture farmer gather scavenge pick_up fish fishing angler chop woodchop rake feeding growth_promoter mineral".Split(' ')),
+        ("Cleaning & housework", "sweep broom scrub clean wash washing wipe shine sprinkle dust_off vacuum snow_removal mat_remove".Split(' ')),
+        ("Shops & service", "shop waiter sell serve deliver count$ box_count money ledger order check_item".Split(' ')),
+        ("Carrying & lifting", "carry lift box brick rammer cannon push_up pull_up".Split(' ')),
+        ("Prayer & ceremony", "pray worship salute ceremony ritual oath bless healing jp_bow gentleman_bow greeting_respect".Split(' ')),
+        ("Greetings & farewells", "greet greeting wave byebye welcome bow$ hello".Split(' ')),
+        ("Calling & addressing", "call shout announce speech lecture teach coach guide direction explain order strategy_meeting school_lesson".Split(' ')),
+        ("Talking", "talk speak add_ chat gossip".Split(' ')),
+        ("Listening", "listen".Split(' ')),
+        ("Looking & searching", "look search watch observe peep scope glasses onlooker take_look inspect check".Split(' ')),
+        ("Thinking", "think ponder wonder muse inspiration perceive question doubt confus mysterious".Split(' ')),
+        ("Worry & unease", "worr trouble uneasy fidget caution anxiety nervous".Split(' ')),
+        ("Fear", "fear scare cower shiver tremble panic cold$ startle frighten escape captured bind jail hand_cold".Split(' ')),
+        ("Sorrow", "cry$ sad sob weep grief mourn tear regret sorry depress orz sulk sigh disappoint".Split(' ')),
+        ("Anger & provoking", "angry anger rage furious threat annoy provoke come_on menace brawl catfight".Split(' ')),
+        ("Joy & cheer", "laugh joy happy cheer clap smile celebrat celeb excited appreciat confetti special_joy gal_peace skillget soulget relicget zodiacget kettleget spirit".Split(' ')),
+        ("Gestures & reactions", "reaction shock surprise nod yes$ no$ please thank attention agree deny point beckon hand$ give blushing shy myself oneself finger_snap scratch touch_cheeks comfort$ cling protect rescue hold_out baby".Split(' ')),
+        ("Holding & showing items", "item have_ hold_ flower present show offer tomestone photo".Split(' ')),
+        ("Play & games", "pinwheel park_play play_light plane_play skipping_rope ken_ken_pa ufo_catcher omikuji sumo gymnastic cardgame swim diving_pool sauna therapy simulation link_lesson".Split(' ')),
+        ("Animals & mounts", "chocobo horse cat$ dog bird pet$ feed alpaca punuty mount".Split(' ')),
+        ("Resting & idle", "stand idle wait wall lean rest pose base comfortable old_person cute_stand arms$ adjust equip mask gird lipstick necklace stretch yawn breath inhale exhale sniff waist rubbing_hands table_elbow sit$ sit ground floor lie$ sleep nap kneel seiza crouch squat".Split(' ')),
+    ];
+
+    // b84: the DM's corrections to the keyword pass (by bare stem). make_paper is the physical craft, not writing;
+    // paper_bag_listen is someone standing and talking with a bag; rub_brush scrubs a wall with a big hand brush.
+    private static readonly Dictionary<string, string> SectionFixes = new(StringComparer.Ordinal)
+    {
+        ["make_paper"] = "Crafting & tools",
+        ["paper_bag_listen"] = "Talking",
+        ["rub_brush"] = "Cleaning & housework",
+    };
+
+    /// <summary>Not yet placed: the keyword pass found nothing, so the pose's prop decides once props are attached.</summary>
+    private const string Pending = "\0pending";
 
     // Rows never offered: low-poly/test/vfx/no-sound duplicates, mount/monster-only and race-variant debris.
     private static readonly Regex Junk = new(@"lowpoly|^test$|^test_mount$|vfx|no_se|^m\d{4}_|buddychocobo|^id\d|_practice$");
@@ -170,21 +206,67 @@ public sealed class PoseLibrary
     }
 
     /// <summary>The library group for a bare event stem ("stand_eat_bread_yum" -> "Eating &amp; drinking").</summary>
-    public static string GroupOf(string stem)
+    public static string GroupOf(string stem) => SectionFixes.TryGetValue(stem, out var f) ? f : Match(Keywords, stem) ?? "More";
+
+    /// <summary>b84: where the body is in this pose ("Standing" when nothing says otherwise).</summary>
+    public static string PositionOf(string stem) => Match(Positions, stem) ?? "Standing";
+
+    private static string? Match((string Group, string[] Tokens)[] table, string stem)
     {
         var words = Regex.Split(stem, @"[_\d]+").Where(w => w.Length > 0).ToArray();
-        foreach (var (g, toks) in Keywords)
+        foreach (var (g, toks) in table)
             if (toks.Any(t => TokenMatch(t, words, stem))) return g;
-        return "More";
+        return null;
     }
 
-    /// <summary>The order groups appear in (rail + "All poses"): postures first, then moods, then activities.</summary>
+    /// <summary>"event_base/event_base_stand_read_loop" -> "stand_read".</summary>
+    private static string BareStem(string key)
+    {
+        var leaf = key[(key.IndexOf('/') + 1)..];
+        var m = Suffix.Match(leaf);
+        if (m.Success) leaf = leaf[..m.Index];
+        return Regex.Replace(leaf, @"^event_(base_)?", "");
+    }
+
+    /// <summary>The order sections appear in: everyday and social first, then moods, then work and play.</summary>
     public static readonly string[] GroupOrder =
     [
-        "Hurt & collapse", "On a chair", "On the ground", "Kneeling", "Lying", "Crouching", "Standing & idle", "Walking",
-        "Talking", "Thinking & worry", "Reactions", "Joy", "Sorrow", "Fear", "Anger & provoking", "Prayer & ceremony",
-        "Performing", "Eating & drinking", "Crafting & chores", "Battle & weapons", "Animals & mounts", "Warp in & out", "More",
+        "Resting & idle", "Talking", "Listening", "Calling & addressing", "Greetings & farewells", "Gestures & reactions",
+        "Looking & searching", "Thinking", "Worry & unease", "Joy & cheer", "Sorrow", "Fear", "Anger & provoking",
+        "Hurt & collapse", "Prayer & ceremony", "Reading & writing", "Eating & drinking", "Cooking", "Crafting & tools",
+        "Farming & gathering", "Cleaning & housework", "Shops & service", "Carrying & lifting", "Holding & showing items",
+        "Music & dance", "Play & games", "Magic & casting", "Combat & weapons", "Guarding & stances", "Animals & mounts",
+        "Moving", "Warp in & out", "More",
     ];
+
+    // Unplaced poses, by the prop the game's NPCs hold in them (the draft's tie-break; "paper bag" is not paper).
+    private static readonly Regex ReadProp = new(@"book|scroll|paper(?! bag)|letter|notepad|quill|hingan brush", RegexOptions.IgnoreCase);
+    private static readonly Regex EatProp = new(@"cup|mug|bottle|glass|bread|bowl|fork|spoon|pipe|food|slice|burger|cake", RegexOptions.IgnoreCase);
+
+    /// <summary>b84: the second pass, once props are attached: a pose no keyword placed goes by its prop, then by
+    /// movement or a non-standing position (Resting &amp; idle), else More.</summary>
+    private static IReadOnlyList<LibGroup> PlacePending(IReadOnlyList<LibGroup> groups)
+    {
+        var map = groups.ToDictionary(g => g.Name, g => g.Items.ToList());
+        if (map.Remove(Pending, out var pending))
+            foreach (var e in pending)
+            {
+                var label = e.Prop?.Label ?? "";
+                var g = ReadProp.IsMatch(label) ? "Reading & writing"
+                      : EatProp.IsMatch(label) ? "Eating & drinking"
+                      : e.Posture == "Moving" ? "Moving"
+                      : e.Posture != "Standing" ? "Resting & idle"
+                      : "More";
+                if (!map.TryGetValue(g, out var l)) map[g] = l = new List<LibEntry>();
+                l.Add(e);
+            }
+        return GroupOrder.Where(map.ContainsKey)
+            .Select(g => new LibGroup(g, map[g]
+                .OrderBy(e => IsCurated(e.Id) ? 0 : 1)
+                .ThenBy(e => IsCurated(e.Id) ? CuratedRank(e.Id) : 0)
+                .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList()))
+            .ToList();
+    }
 
     private static readonly Regex Suffix = new(@"_(start|loop|end|st|lp|ed)$");
 
@@ -194,6 +276,7 @@ public sealed class PoseLibrary
         var used = new HashSet<ushort>();
         void Add(string g, LibEntry e)
         {
+            e = e with { Posture = PositionOf(BareStem(e.Key)) };
             if (!groups.TryGetValue(g, out var l)) groups[g] = l = new List<LibEntry>();
             l.Add(e);
             used.Add(e.Id);
@@ -251,15 +334,11 @@ public sealed class PoseLibrary
             if (unique != name) e = e with { Name = unique };
             var bare = Regex.Replace(stem, @"^event_(base_)?", "");
             if (Junk.IsMatch(bare)) continue;
-            Add(GroupOf(bare), e);
+            Add(SectionFixes.TryGetValue(bare, out var fix) ? fix : Match(Keywords, bare) ?? Pending, e);
         }
 
-        return GroupOrder.Where(groups.ContainsKey)
-            .Select(g => new LibGroup(g, groups[g]
-                .OrderBy(e => IsCurated(e.Id) ? 0 : 1)
-                .ThenBy(e => IsCurated(e.Id) ? CuratedRank(e.Id) : 0)
-                .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList()))
-            .ToList();
+        // Sorted and the pending ones placed in PlacePending, after AttachAutoProps.
+        return groups.Select(kv => new LibGroup(kv.Key, kv.Value)).ToList();
     }
 
     private static bool IsCurated(ushort id) => CuratedRank(id) < int.MaxValue;
@@ -377,9 +456,31 @@ public sealed class PoseLibrary
     private static readonly int[] AdultBodies =
         [101, 201, 301, 401, 501, 601, 701, 801, 901, 1001, 1101, 1201, 1301, 1401, 1501, 1601, 1701, 1801];
 
-    /// <summary>b42: does this timeline's animation spawn a visual effect of its own (a C012 node pointing at an .avfx
-    /// inside the pap)? Such effects outlive an interrupted clip (touch ele shock's lightning stayed until a map change),
-    /// so AnimationService redraws the actor when it releases one. Read once per id from the first body that ships it.</summary>
+#if HDM_LAB
+    /// <summary>b82 (F-22, Lab): a body's look-at limits from chara/human/cRRRR/skeleton/base/b0001/skl_cRRRRb0001.skp
+    /// (the skeleton parameter file). Four joint records from 0x25, 56 bytes each: f32 rangeA max/min, rangeB max/min,
+    /// 3 x 0, 30 deg, offset A, offset B, 0, i32 1, f32 weight, i32 index. Degrees out; null if unreadable.</summary>
+    public (float AMax, float AMin, float BMax, float Weight, float Offset)[]? LookAtLimits(int body)
+    {
+        try
+        {
+            var d = _data.GetFile($"chara/human/c{body:D4}/skeleton/base/b0001/skl_c{body:D4}b0001.skp")?.Data;
+            if (d == null || d.Length < 0x25 + 4 * 56 || d[0] != 'p' || d[1] != 'l' || d[2] != 'k' || d[3] != 's') return null;
+            var n = Math.Min((int)d[0x20], 8);
+            var r = new (float, float, float, float, float)[n];
+            const float Deg = 180f / MathF.PI;
+            for (var i = 0; i < n; i++)
+            {
+                var o = 0x25 + i * 56;
+                float F(int k) => BitConverter.ToSingle(d, o + 4 * k);
+                r[i] = (F(0) * Deg, F(1) * Deg, F(2) * Deg, F(12), F(8) != 0 ? F(8) : F(9));
+            }
+            return r;
+        }
+        catch { return null; }
+    }
+#endif
+
     /// <summary>b73: the prop is an animated model (its weapon set ships its own animation file, e.g. a book that opens).</summary>
     public bool PropAnimates(HandProp p)
     {
@@ -389,6 +490,9 @@ public sealed class PoseLibrary
     }
     private readonly Dictionary<ushort, bool> _propAnim = new();
 
+    /// <summary>b42: does this timeline's animation spawn a visual effect of its own (a C012 node pointing at an .avfx
+    /// inside the pap)? Such effects outlive an interrupted clip (touch ele shock's lightning stayed until a map change),
+    /// so AnimationService redraws the actor when it releases one. Read once per id from the first body that ships it.</summary>
     public bool HasEffect(ushort id)
     {
         if (_hasEffect.TryGetValue(id, out var hit)) return hit;
@@ -427,6 +531,30 @@ public sealed class PoseLibrary
         _posesByBody[body] = result;
         return result;
     }
+
+    private readonly Dictionary<IReadOnlyList<LibGroup>, IReadOnlyList<LibGroup>> _byPosition = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>b84: the same poses grouped by POSITION (Standing, On a chair, Lying...), each group in section order,
+    /// so the rows inside still fall under their activity dividers. Keyed on the per-body list it regroups.</summary>
+    public IReadOnlyList<LibGroup> PositionsFor(int body)
+    {
+        var src = PosesFor(body);
+        if (_byPosition.TryGetValue(src, out var hit)) return hit;
+        var r = PositionOrder
+            .Select(p => new LibGroup(p, src.SelectMany(g => g.Items.Where(e => e.Posture == p)).ToList()))
+            .Where(g => g.Items.Count > 0).ToList();
+        _byPosition[src] = r;
+        return r;
+    }
+
+    /// <summary>b84: the activity section an entry is listed under (for the dividers in "By position").</summary>
+    public string SectionOf(LibEntry e)
+    {
+        if (_sectionById.Count == 0)
+            foreach (var g in Poses) foreach (var x in g.Items) _sectionById[x.Id] = g.Name;
+        return _sectionById.TryGetValue(e.Id, out var s) ? s : "More";
+    }
+    private readonly Dictionary<ushort, string> _sectionById = new();
 
     // ---- job skills --------------------------------------------------------------------------------------
 

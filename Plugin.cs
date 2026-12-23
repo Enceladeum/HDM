@@ -69,6 +69,9 @@ public sealed class Plugin : IDalamudPlugin
 #endif
 
     private readonly UniversalPoses _universal;
+#if HDM_LAB
+    private readonly LookAtProbe _lookAt;   // b81 probe: drive the game's own look-at
+#endif
 #if HDM_LIVEPOSE
     private readonly LivePoseBridge _livePose;   // b66 probe: HDM poses on the appearance-sync bus via LivePose
 #endif
@@ -247,6 +250,9 @@ public sealed class Plugin : IDalamudPlugin
         _guise.ClearDisguiseOnMapChange = config.ClearDisguisesOnMapChange; // seed the opt-in map-hop own-body strip (default off — keep disguise across zones)
         // b33: every event pose on every adult body, via Penumbra temporary-mod swaps. See UniversalPoses.
         _universal    = new UniversalPoses(PluginInterface, Framework, DataManager, Log, config, poses, Notifications);
+#if HDM_LAB
+        _lookAt       = new LookAtProbe(Objects, Targets, Framework, Log);
+#endif
 #if HDM_LIVEPOSE
         _livePose     = new LivePoseBridge(PluginInterface, Objects, Framework, Log, _anim, config);
 #endif
@@ -257,6 +263,9 @@ public sealed class Plugin : IDalamudPlugin
         _main         = new MainWindow(index, timeline, poses, content, territory, manual, stems, instanced, lore, level, webloc, companion, enpcLoc, _harvest, _guise, _humanGuise, _anim, _spawn, _possession, _ipc, moniker, config, PluginInterface, Objects, Targets, ClientState, Textures, Log, accent);
 
         _windows.AddWindow(_main);
+#if HDM_LAB
+        _main.LookAtProbe = _lookAt.Command;
+#endif
 #if HDM_LIVEPOSE
         _main.LivePoseStatus = () => _livePose.AutoStatus;
 #endif
@@ -303,6 +312,9 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+#if HDM_LAB
+        _lookAt.Dispose();
+#endif
 #if HDM_LIVEPOSE
         _livePose.Dispose();
 #endif
@@ -378,6 +390,9 @@ public sealed class Plugin : IDalamudPlugin
 #endif
 #if HDM_TESTING
             "proprot"                    => PropRot(rest),               // b75 tuning: turn the prop in your hand
+#endif
+#if HDM_LAB
+            "look"                       => _lookAt.Command(rest),      // b81 probe: the game's own look-at
 #endif
             "diag" or "dump"             => _main.CommandDiag(),
             // Dev-only: exercise the HMS IPC receiver path (apply/revert/play/spawn/snapshot) on a local
